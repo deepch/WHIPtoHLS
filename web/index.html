@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WHIPtoHLS</title>
+<link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+<header><a class="home" href="/">WHIPtoHLS</a><span class="sub">WHIP in, HLS out</span></header>
+<main>
+  <div id="list" class="list"><p class="empty">Loading…</p></div>
+  <p class="meta">Publish with any WHIP client (OBS 30+, a browser, GStreamer whipsink) to
+    <code id="whip-url"></code>. A stream turns live once its first key frame arrives.</p>
+</main>
+<script>
+const base = location.origin;
+document.getElementById('whip-url').textContent = base + '/whip/{name}';
+function el(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text) e.textContent = text;
+  return e;
+}
+async function refresh() {
+  let list;
+  try {
+    list = await (await fetch('/api/streams', {cache: 'no-store'})).json();
+  } catch (e) { return; }
+  const box = document.getElementById('list');
+  box.replaceChildren();
+  if (!list.length) box.append(el('p', 'empty', 'No streams configured. Set any_stream or add streams to config.json.'));
+  for (const s of list) {
+    const row = el('div', 'row');
+    row.append(el('span', 'name', s.name));
+    row.append(el('span', 'badge' + (s.live ? ' live' : ''), s.live ? 'LIVE' : 'idle'));
+    row.append(el('span', 'grow', s.live ? s.codecs + ' · since ' + new Date(s.since).toLocaleTimeString() : base + s.whip));
+    const play = el('a', '', 'Play'); play.href = '/play/' + encodeURIComponent(s.name);
+    const pub = el('a', '', 'Publish from this browser'); pub.href = '/publish/' + encodeURIComponent(s.name);
+    const m3u8 = el('a', '', 'index.m3u8'); m3u8.href = s.hls;
+    row.append(play, pub, m3u8);
+    box.append(row);
+  }
+}
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

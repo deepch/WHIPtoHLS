@@ -1,0 +1,14 @@
+{
+  "server": {
+    "http_port": ":8083",
+    "ice_servers": ["stun:stun.l.google.com:19302"],
+    "segment_duration": 2,
+    "part_duration": 0,
+    "any_stream": false
+  },
+  "streams": {
+    "demo": {
+      "token": ""
+    }
+  }
+}
