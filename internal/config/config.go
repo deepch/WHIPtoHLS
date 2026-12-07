@@ -31,6 +31,10 @@ type Server struct {
 	// WebRTCPortMin and WebRTCPortMax limit the UDP ports used for media.
 	WebRTCPortMin uint16 `json:"webrtc_port_min"`
 	WebRTCPortMax uint16 `json:"webrtc_port_max"`
+	// WebRTCPort puts every WebRTC peer on this one port, UDP and TCP
+	// (ICE-TCP for networks that block UDP). One port to forward on a
+	// router or publish from Docker. Excludes the min/max range.
+	WebRTCPort uint16 `json:"webrtc_port"`
 	// SegmentDuration is the minimum HLS segment length in seconds; a
 	// segment ends at the first key frame after it. Default 2.
 	SegmentDuration float64 `json:"segment_duration"`
@@ -99,6 +103,9 @@ func (c *Config) Normalize() error {
 	if (lo == 0) != (hi == 0) || lo > hi || (lo != 0 && lo == hi) {
 		errs = append(errs, fmt.Errorf("config: webrtc_port_min (%d) and webrtc_port_max (%d) must be set together and min < max", lo, hi))
 	}
+	if c.Server.WebRTCPort != 0 && lo != 0 {
+		errs = append(errs, errors.New("config: set either webrtc_port or webrtc_port_min/webrtc_port_max, not both"))
+	}
 	if c.Server.SegmentDuration < 0.5 || c.Server.SegmentDuration > 30 {
 		errs = append(errs, fmt.Errorf("config: segment_duration %v must be between 0.5 and 30 seconds", c.Server.SegmentDuration))
 	}
@@ -108,28 +115,7 @@ func (c *Config) Normalize() error {
 	if len(c.Streams) == 0 && !c.Server.AnyStream {
 		errs = append(errs, errors.New("config: no streams and any_stream is false, nothing can publish"))
 	}
-	for name := range c.Streams {
-		if !ValidName(name) {
-			errs = append(errs, fmt.Errorf("config: stream name %q: use letters, digits, '-', '_' and '.'", name))
-		}
-	}
 	return errors.Join(errs...)
-}
-
-// ValidName reports whether name can be a stream name: it becomes a URL
-// path segment, so only [A-Za-z0-9._-], up to 64 bytes, not "." or "..".
-func ValidName(name string) bool {
-	if name == "" || len(name) > 64 || name == "." || name == ".." {
-		return false
-	}
-	for _, r := range name {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '_', r == '.':
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // NormalizeAddr turns "8083" into ":8083" and "" into DefaultAddr.

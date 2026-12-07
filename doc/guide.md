@@ -17,7 +17,7 @@
 
 ### A browser
 
-Open `/publish/{name}`, pick the camera or the screen, enter the token if
+Open `/stream/publish/{name}`, pick the camera or the screen, enter the token if
 the stream has one and press *Start publishing*. The page asks the browser
 for H.264 and a fixed resolution (it drops frames, not pixels, when the
 network is slow). Camera access needs `https://` or `localhost`.
@@ -34,7 +34,7 @@ gst-launch-1.0 videotestsrc is-live=true ! videoconvert ! x264enc tune=zerolaten
 
 ## Play
 
-- In a browser: `/play/{name}`. Safari and iOS play HLS natively, other
+- In a browser: `/stream/player/{name}`. Safari and iOS play HLS natively, other
   browsers use the embedded hls.js. The page waits for the publisher and
   reconnects when the stream restarts.
 - Anywhere else: `http://your-host:8083/hls/{name}/index.m3u8` in VLC,
@@ -46,7 +46,7 @@ gst-launch-1.0 videotestsrc is-live=true ! videoconvert ! x264enc tune=zerolaten
   <img src="img/desktop-player.jpg" alt="Player with the stream list" width="100%">
 </p>
 
-**Player** (`/play/{name}`; `/` opens the first stream). The stream list is
+**Player** (`/stream/player/{name}`; `/` opens the first stream). The stream list is
 on the left (a scrolling row on phones), green dots mark live streams. The
 badge shows `OFFLINE`, `CONNECTING` or `LIVE`; under the picture are the
 resolution, the codecs, the distance to the live edge and the player
@@ -66,7 +66,7 @@ someone does; when the publisher leaves it goes back to waiting.
   <img src="img/desktop-publish.jpg" alt="Publishing the camera from the browser" width="100%">
 </p>
 
-**Publish** (`/publish/{name}`). A WHIP client in the page: camera and
+**Publish** (`/stream/publish/{name}`). A WHIP client in the page: camera and
 microphone, or the screen, sent as H.264 and Opus. The token field shows
 when the stream has a token. Under the preview are the sent resolution,
 codec and bitrate. *Stop* sends DELETE.
@@ -103,8 +103,9 @@ to the server.
 | Setup | Config |
 |---|---|
 | LAN | defaults |
-| server behind NAT with port forwarding | `webrtc_port_min`/`webrtc_port_max`, forward that UDP range, public IP in `ice_candidates` |
-| Docker | `--network host`, or a published UDP range plus `ice_candidates` |
+| server behind NAT with port forwarding | `webrtc_port`, forward that port (UDP and TCP), public IP in `ice_candidates` |
+| UDP blocked between publisher and server | `webrtc_port`: ICE-TCP on the same port |
+| Docker | `--network host`, or `webrtc_port` published as UDP and TCP plus `ice_candidates` |
 | publisher behind a strict firewall | a TURN server in `ice_servers` with `ice_username`/`ice_credential` |
 
 Put the server behind a TLS reverse proxy (Caddy, nginx) for `https://`:

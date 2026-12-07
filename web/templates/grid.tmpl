@@ -6,12 +6,12 @@
     <div class="grid grid-cols-1 gap-4 md:grid-cols-2">
       {{- range .Streams }}
       <figure class="overflow-hidden rounded-xl bg-white shadow-sm ring-1 ring-slate-200">
-        <iframe src="/play/{{ . }}?embed=1" title="{{ . }}" loading="lazy"
+        <iframe src="/stream/player/{{ . }}?embed=1" title="{{ . }}" loading="lazy"
                 allow="autoplay; fullscreen; picture-in-picture" allowfullscreen
                 class="block aspect-video w-full border-0 bg-slate-950"></iframe>
         <figcaption data-stream="{{ . }}" class="flex items-center justify-between gap-3 px-4 py-2.5 text-sm">
           <span class="flex min-w-0 items-center gap-2"><span class="stream-dot size-2 shrink-0 rounded-full bg-slate-300"></span><span class="truncate font-medium">{{ . }}</span></span>
-          <a href="/play/{{ . }}" class="shrink-0 text-xs text-slate-500 hover:text-slate-900">Open</a>
+          <a href="/stream/player/{{ . }}" class="shrink-0 text-xs text-slate-500 hover:text-slate-900">Open</a>
         </figcaption>
       </figure>
       {{- end }}

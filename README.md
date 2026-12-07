@@ -37,8 +37,8 @@ cd WHIPtoHLS
 go run .
 ```
 
-Open <http://127.0.0.1:8083/publish/demo>, press **Start publishing** and
-allow the camera, then open <http://127.0.0.1:8083/play/demo> in another
+Open <http://127.0.0.1:8083/stream/publish/demo>, press **Start publishing** and
+allow the camera, then open <http://127.0.0.1:8083/stream/player/demo> in another
 tab.
 
 From OBS: *Settings → Stream → Service: WHIP*, server
@@ -63,8 +63,8 @@ docker run --network host -v $PWD/config.json:/app/config.json whiptohls
 ```
 
 WebRTC media comes in on UDP ports picked at runtime, so with Docker use
-`--network host`, or fix the range with `webrtc_port_min`/`webrtc_port_max`,
-publish it (`-p 50000-50100:50000-50100/udp`) and put the host's IP into
+`--network host`, or put every publisher on one port with `webrtc_port`,
+publish it (`-p 8443:8443/udp -p 8443:8443/tcp`) and put the host's IP into
 `ice_candidates`.
 
 ## How it works
@@ -94,15 +94,18 @@ flowchart LR
 6. DELETE on the session URL, a closed tab or a failed connection ends the
    publish; the name is free again.
 
-The code is two packages and two vdk ones:
+The code is three packages:
 
 | Package | Job |
 |---|---|
 | `internal/config` | `config.json`: parse, defaults, validation |
-| `internal/server` | pages, WHIP routing and tokens, HLS routing, CORS |
+| `internal/stream` | one publisher per stream, packets → vdk `format/hls` muxer, new muxer on a codec change |
+| `internal/server` | pages, WHIP routing and tokens (vdk `format/whip`), HLS routing, CORS |
 | `web` | templates, player and publisher JS, Tailwind CSS (source in `tools/tailwind`) |
-| vdk `format/whip` | WHIP endpoint, WebRTC, RTP → `av.Packet` |
-| vdk `format/hls` | `av.Packet` → fMP4 HLS and LL-HLS |
+
+`main.go` wires them together and handles flags and shutdown. vdk
+`format/whip` turns WebRTC into `av.Packet`, vdk `format/hls` turns those
+into fMP4 HLS and LL-HLS.
 
 ## Configuration
 
@@ -114,6 +117,7 @@ The code is two packages and two vdk ones:
     "ice_username": "",
     "ice_credential": "",
     "ice_candidates": [],
+    "webrtc_port": 0,
     "webrtc_port_min": 0,
     "webrtc_port_max": 0,
     "segment_duration": 2,
@@ -134,6 +138,7 @@ The code is two packages and two vdk ones:
 | `http_port` | listen address, `":8083"` or `"127.0.0.1:8083"` |
 | `ice_servers` | STUN/TURN URLs the server gathers candidates with; the whole list |
 | `ice_candidates` | public IPs announced instead of local ones (1:1 NAT, Docker, cloud VM) |
+| `webrtc_port` | every publisher on this one port, UDP and TCP (ICE-TCP); excludes the range |
 | `webrtc_port_min/max` | UDP port range for media |
 | `segment_duration` | minimum segment length, seconds (0.5–30) |
 | `part_duration` | LL-HLS part length, seconds; 0 is plain HLS |

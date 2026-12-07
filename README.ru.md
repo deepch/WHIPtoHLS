@@ -38,9 +38,9 @@ cd WHIPtoHLS
 go run .
 ```
 
-Откройте <http://127.0.0.1:8083/publish/demo>, нажмите **Start
+Откройте <http://127.0.0.1:8083/stream/publish/demo>, нажмите **Start
 publishing** и разрешите камеру, затем откройте
-<http://127.0.0.1:8083/play/demo> в другой вкладке.
+<http://127.0.0.1:8083/stream/player/demo> в другой вкладке.
 
 Из OBS: *Настройки → Трансляция → Сервис: WHIP*, сервер
 `http://127.0.0.1:8083/whip/demo`, Bearer-токен пустой (или `token`
@@ -65,9 +65,9 @@ docker run --network host -v $PWD/config.json:/app/config.json whiptohls
 ```
 
 Медиа WebRTC приходит на UDP-порты, выбираемые во время работы, поэтому в
-Docker используйте `--network host` или зафиксируйте диапазон через
-`webrtc_port_min`/`webrtc_port_max`, опубликуйте его
-(`-p 50000-50100:50000-50100/udp`) и укажите IP хоста в `ice_candidates`.
+Docker используйте `--network host` или переведите всех публикующих на один
+порт через `webrtc_port`, опубликуйте его
+(`-p 8443:8443/udp -p 8443:8443/tcp`) и укажите IP хоста в `ice_candidates`.
 
 ## Как это работает
 
@@ -96,15 +96,18 @@ flowchart LR
 6. DELETE на URL сессии, закрытая вкладка или оборванное соединение
    завершают публикацию; имя снова свободно.
 
-Код — два пакета проекта и два пакета vdk:
+Код состоит из трёх пакетов:
 
 | Пакет | Задача |
 |---|---|
 | `internal/config` | `config.json`: разбор, значения по умолчанию, проверка |
-| `internal/server` | страницы, маршруты WHIP и токены, маршруты HLS, CORS |
+| `internal/stream` | один публикующий на поток, пакеты → муксер vdk `format/hls`, новый муксер при смене кодека |
+| `internal/server` | страницы, маршруты WHIP и токены (vdk `format/whip`), маршруты HLS, CORS |
 | `web` | шаблоны, JS плеера и публикации, Tailwind CSS (исходник в `tools/tailwind`) |
-| vdk `format/whip` | WHIP-эндпоинт, WebRTC, RTP → `av.Packet` |
-| vdk `format/hls` | `av.Packet` → fMP4 HLS и LL-HLS |
+
+`main.go` связывает их вместе и обрабатывает флаги и завершение работы.
+vdk `format/whip` превращает WebRTC в `av.Packet`, vdk `format/hls` —
+пакеты в fMP4 HLS и LL-HLS.
 
 ## Настройка
 
@@ -116,6 +119,7 @@ flowchart LR
     "ice_username": "",
     "ice_credential": "",
     "ice_candidates": [],
+    "webrtc_port": 0,
     "webrtc_port_min": 0,
     "webrtc_port_max": 0,
     "segment_duration": 2,
@@ -136,6 +140,7 @@ flowchart LR
 | `http_port` | адрес, `":8083"` или `"127.0.0.1:8083"` |
 | `ice_servers` | STUN/TURN-серверы для сбора кандидатов; список целиком |
 | `ice_candidates` | публичные IP вместо локальных (1:1 NAT, Docker, облачная VM) |
+| `webrtc_port` | все публикующие на одном порту, UDP и TCP (ICE-TCP); исключает диапазон |
 | `webrtc_port_min/max` | диапазон UDP-портов для медиа |
 | `segment_duration` | минимальная длина сегмента, секунды (0.5–30) |
 | `part_duration` | длина части LL-HLS, секунды; 0 — обычный HLS |

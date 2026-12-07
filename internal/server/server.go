@@ -1,5 +1,5 @@
-// Package server is the HTTP side: the WHIP endpoint that takes a
-// WebRTC publisher in, the HLS endpoint that browsers play, and the pages.
+// Package server is the HTTP side: the pages, the WHIP endpoint that takes
+// a publisher in, and the HLS that browsers play.
 package server
 
 import (
@@ -7,260 +7,323 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"html/template"
-	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"slices"
-	"sort"
 	"strings"
-	"sync"
 	"time"
 
-	"github.com/deepch/vdk/av"
-	"github.com/deepch/vdk/format/hls"
+	"github.com/deepch/vdk/format/whip"
+	"github.com/pion/ice/v4"
+	pion "github.com/pion/webrtc/v4"
 
-	"github.com/deepch/WHIPtoHLS/internal/config"
+	"github.com/deepch/WHIPtoHLS/internal/stream"
 )
 
-// Session is one WHIP publisher as the server uses it: the part of a vdk
-// format/whip Session it needs.
-type Session interface {
-	// ID is the last element of the session's Location URL.
-	ID() string
-	// Path is the URL path the offer was POSTed to, "/whip/{name}".
-	Path() string
-	// Streams blocks until the codecs of the published tracks are known
-	// (for H.264, until SPS and PPS arrived).
-	Streams() ([]av.CodecData, error)
-	// ReadPacket returns the next packet; an error ends the publish.
-	ReadPacket() (av.Packet, error)
-	// Close hangs up the peer and unblocks Streams and ReadPacket.
-	Close() error
+// Options configure the server.
+type Options struct {
+	ICEServers    []string
+	ICEUsername   string
+	ICECredential string
+	ICECandidates []string
+	PortMin       uint16
+	PortMax       uint16
+	// ICEUDPMux and ICETCPMux, when set, carry every peer on one shared
+	// port (config webrtc_port).
+	ICEUDPMux ice.UDPMux
+	ICETCPMux ice.TCPMux
+	// KeyFrameInterval is how often a publisher is asked for a key frame;
+	// a segment can end only at one. Use the segment duration.
+	KeyFrameInterval time.Duration
+	// CORSOrigins are the allowed origins. Empty allows any origin without
+	// credentials.
+	CORSOrigins []string
+	// Web holds templates/ and static/. Nil serves the API only.
+	Web fs.FS
+	// NewWHIP creates the WHIP endpoint. Default is the vdk format/whip
+	// server.
+	NewWHIP func(whip.Options) WHIP
 }
 
-// WHIP is the WHIP endpoint: an http.Handler for POST and DELETE that
-// calls onPublish for every session it answered.
+// WHIP is the part of the vdk format/whip server the server uses: POST
+// and DELETE, and Close on shutdown.
 type WHIP interface {
 	http.Handler
 	Close() error
 }
 
-// Options configure the server.
-type Options struct {
-	Config *config.Config
-	// Web holds the pages and static/. Nil serves the API only.
-	Web fs.FS
-	// NewWHIP creates the WHIP endpoint. Default is vdk format/whip
-	// (whip.go).
-	NewWHIP func(c config.Server, onPublish func(Session)) WHIP
-}
-
 // Server serves HTTP. Create it with New.
 type Server struct {
+	hub  *stream.Hub
 	opts Options
-	cfg  *config.Config
 	whip WHIP
-	mux  *http.ServeMux
 	tmpl *template.Template
-
-	mu      sync.Mutex
-	streams map[string]*publish // name -> publisher, or a reservation
-	wg      sync.WaitGroup
-}
-
-// publish is one WHIP session feeding one HLS muxer. Between the POST
-// and OnPublish it is a reservation of the name with a nil session.
-type publish struct {
-	mu      sync.Mutex
-	sess    Session
-	started time.Time
-	hls     *hls.Muxer // nil until codecs are known
-	codecs  string
+	mux  *http.ServeMux
 }
 
 // New builds the handler. Publishers are hung up when ctx is cancelled.
-func New(ctx context.Context, opts Options) (*Server, error) {
-	if opts.Config == nil {
-		return nil, errors.New("server: no config")
-	}
+func New(ctx context.Context, hub *stream.Hub, opts Options) (*Server, error) {
 	if opts.NewWHIP == nil {
-		opts.NewWHIP = newWHIP
+		opts.NewWHIP = func(o whip.Options) WHIP { return whip.NewServer(o) }
 	}
-	s := &Server{opts: opts, cfg: opts.Config, mux: http.NewServeMux(), streams: map[string]*publish{}}
-	s.whip = opts.NewWHIP(opts.Config.Server, s.onPublish)
-
-	s.mux.HandleFunc("POST /whip/{name}", s.handlePublish)
-	s.mux.HandleFunc("DELETE /whip/{name}/{id}", s.handleHangup)
-	s.mux.HandleFunc("PATCH /whip/{name}/{id}", func(w http.ResponseWriter, r *http.Request) {
-		// Trickle ICE and ICE restarts are optional in WHIP; the answer
-		// already carries every candidate.
-		http.Error(w, "trickle ICE is not supported", http.StatusMethodNotAllowed)
+	s := &Server{hub: hub, opts: opts, mux: http.NewServeMux()}
+	s.whip = opts.NewWHIP(whip.Options{
+		OnPublish:        s.onPublish,
+		ICEServers:       s.iceServers(),
+		NoDefaultSTUN:    true, // config.json ice_servers is the whole list
+		ICECandidates:    opts.ICECandidates,
+		PortMin:          opts.PortMin,
+		PortMax:          opts.PortMax,
+		KeyFrameInterval: opts.KeyFrameInterval,
+		Configure:        s.configureICE,
 	})
-	s.mux.HandleFunc("GET /hls/{name}/{file...}", s.handleHLS)
-	s.mux.HandleFunc("GET /api/streams", s.handleList)
+	context.AfterFunc(ctx, func() { s.whip.Close() })
 
-	go func() {
-		<-ctx.Done()
-		s.whip.Close()
-	}()
-
+	s.mux.HandleFunc("POST /whip/{name}", s.publish)
+	s.mux.HandleFunc("DELETE /whip/{name}/{id}", s.hangup)
+	s.mux.HandleFunc("PATCH /whip/{name}/{id}", s.trickle)
+	s.mux.HandleFunc("GET /hls/{name}/{file...}", s.hls)
+	s.mux.HandleFunc("GET /api/streams", s.streams)
 	if opts.Web != nil {
+		tmpl, err := template.ParseFS(opts.Web, "templates/*.tmpl")
+		if err != nil {
+			return nil, err
+		}
 		static, err := fs.Sub(opts.Web, "static")
 		if err != nil {
 			return nil, err
 		}
-		if s.tmpl, err = template.ParseFS(opts.Web, "templates/*.tmpl"); err != nil {
-			return nil, err
-		}
+		s.tmpl = tmpl
+		s.mux.HandleFunc("GET /{$}", s.index)
+		s.mux.HandleFunc("GET /stream/player/{name}", s.player)
+		s.mux.HandleFunc("GET /stream/publish/{name}", s.publisher)
+		s.mux.HandleFunc("GET /grid", s.grid)
 		s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
-		s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-			if names := s.names(); len(names) > 0 {
-				http.Redirect(w, r, "/play/"+names[0], http.StatusFound)
-				return
-			}
-			s.render(w, r, "player.tmpl", "play", "")
-		})
-		s.mux.HandleFunc("GET /play/{name}", func(w http.ResponseWriter, r *http.Request) {
-			s.render(w, r, "player.tmpl", "play", r.PathValue("name"))
-		})
-		s.mux.HandleFunc("GET /publish/{name}", func(w http.ResponseWriter, r *http.Request) {
-			s.render(w, r, "publish.tmpl", "publish", r.PathValue("name"))
-		})
-		s.mux.HandleFunc("GET /grid", func(w http.ResponseWriter, r *http.Request) {
-			s.render(w, r, "grid.tmpl", "grid", "")
-		})
 	}
 	return s, nil
 }
 
-// Wait returns when every publisher has ended.
-func (s *Server) Wait() { s.wg.Wait() }
-
+// ServeHTTP applies CORS and routes the request.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	if s.cors(w, r) {
+	h := w.Header()
+	if origin := s.corsOrigin(r); origin != "" {
+		h.Set("Access-Control-Allow-Origin", origin)
+		if origin != "*" {
+			// Credentials are only valid with an explicit origin.
+			h.Set("Access-Control-Allow-Credentials", "true")
+			h.Add("Vary", "Origin")
+		}
+	}
+	h.Set("Access-Control-Allow-Headers", "Origin, X-Requested-With, Content-Type, Accept, Authorization, If-Match")
+	h.Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+	// WHIP clients in a page read the session URL from Location.
+	h.Set("Access-Control-Expose-Headers", "Location")
+	if r.Method == http.MethodOptions {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	s.mux.ServeHTTP(w, r)
 }
 
-// corsOrigin is the Access-Control-Allow-Origin for an Origin, "" if the
-// origin is not allowed.
-func (s *Server) corsOrigin(origin string) string {
-	allowed := s.cfg.Server.CrossOriginDomains
+// corsOrigin is the Access-Control-Allow-Origin for the request, "" if
+// its origin is not allowed.
+func (s *Server) corsOrigin(r *http.Request) string {
+	origin := r.Header.Get("Origin")
 	switch {
-	case origin == "":
-		return ""
-	case len(allowed) == 0:
+	case len(s.opts.CORSOrigins) == 0:
 		return "*"
-	case slices.Contains(allowed, origin):
+	case origin != "" && (slices.Contains(s.opts.CORSOrigins, origin) || slices.Contains(s.opts.CORSOrigins, "*")):
 		return origin
 	}
 	return ""
 }
 
-// cors sets the CORS headers and answers preflight requests. WHIP clients
-// in a browser on another origin need it, and so do HLS players.
-func (s *Server) cors(w http.ResponseWriter, r *http.Request) bool {
-	origin := r.Header.Get("Origin")
-	allow := s.corsOrigin(origin)
-	if origin != "" && allow == "" {
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusForbidden)
-			return true
-		}
-		return false
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
+	names := s.hub.Names()
+	w.Header().Set("Cache-Control", "no-store")
+	if len(names) > 0 {
+		// 302, not 301: browsers cache 301 forever and the list may change.
+		http.Redirect(w, r, "/stream/player/"+url.PathEscape(names[0]), http.StatusFound)
+		return
 	}
-	if allow != "" {
-		w.Header().Set("Access-Control-Allow-Origin", allow)
-		if allow != "*" {
-			w.Header().Add("Vary", "Origin")
-		}
-		w.Header().Set("Access-Control-Expose-Headers", "Location")
+	s.render(w, "index.tmpl", s.page("", "play"))
+}
+
+func (s *Server) player(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, ok := s.allowed(name); !ok {
+		httpError(w, stream.ErrNotFound)
+		return
 	}
-	if r.Method == http.MethodOptions {
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, If-Match")
-		w.Header().Set("Access-Control-Max-Age", "600")
-		w.WriteHeader(http.StatusNoContent)
+	w.Header().Set("Cache-Control", "no-store")
+	data := s.page(name, "play")
+	// ?embed=1 is the bare player for an iframe: the grid page and other
+	// sites.
+	data["Embed"] = r.URL.Query().Has("embed")
+	s.render(w, "player.tmpl", data)
+}
+
+func (s *Server) publisher(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if _, ok := s.allowed(name); !ok {
+		httpError(w, stream.ErrNotFound)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.render(w, "publish.tmpl", s.page(name, "publish"))
+}
+
+// grid shows every stream, or those in ?streams=a,b, on one page.
+func (s *Server) grid(w http.ResponseWriter, r *http.Request) {
+	names := s.hub.Names()
+	if want := r.URL.Query().Get("streams"); want != "" {
+		var picked []string
+		for _, n := range strings.Split(want, ",") {
+			if _, ok := s.hub.Get(n); ok {
+				picked = append(picked, n)
+			}
+		}
+		names = picked
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	data := s.page("", "grid")
+	data["Streams"] = names
+	data["Title"] = "All streams"
+	s.render(w, "grid.tmpl", data)
+}
+
+// page is the data of a page about one stream, or none.
+func (s *Server) page(name, page string) map[string]any {
+	token, _ := s.allowed(name)
+	return map[string]any{
+		"Title":   name,
+		"Page":    page,
+		"Stream":  name,
+		"Streams": s.hub.Names(),
+		"Token":   token != "",
+	}
+}
+
+func (s *Server) render(w http.ResponseWriter, name string, data any) {
+	if err := s.tmpl.ExecuteTemplate(w, name, data); err != nil {
+		log.Printf("http: render %s: %v", name, err)
+	}
+}
+
+// allowed returns the token of a stream name and whether it can be
+// published: a configured name, or any valid name with any_stream.
+func (s *Server) allowed(name string) (string, bool) { return s.hub.Token(name) }
+
+// authorize checks the stream's bearer token and answers 401 when it is
+// wrong. Tokens are per stream, so the server checks them, not the WHIP
+// endpoint.
+func authorize(w http.ResponseWriter, r *http.Request, token string) bool {
+	got, _ := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if token == "" || subtle.ConstantTimeCompare([]byte(strings.TrimSpace(got)), []byte(token)) == 1 {
 		return true
 	}
+	w.Header().Set("WWW-Authenticate", `Bearer realm="whip"`)
+	httpError(w, errUnauthorized)
 	return false
 }
 
-// token returns the bearer token a stream needs and whether the stream
-// may be published at all.
-func (s *Server) token(name string) (string, bool) {
-	if c, ok := s.cfg.Streams[name]; ok {
-		return c.Token, true
-	}
-	if s.cfg.Server.AnyStream && config.ValidName(name) {
-		return s.cfg.Server.Token, true
-	}
-	return "", false
-}
-
-func authorized(r *http.Request, token string) bool {
-	if token == "" {
-		return true
-	}
-	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && subtle.ConstantTimeCompare([]byte(strings.TrimSpace(got)), []byte(token)) == 1
-}
-
-// handlePublish checks the stream name and its token, reserves the name
-// and hands the offer to the WHIP endpoint.
-func (s *Server) handlePublish(w http.ResponseWriter, r *http.Request) {
+// publish is the WHIP endpoint: it checks the name and the token, reserves
+// the stream and hands the offer to the vdk WHIP server, which answers
+// 201 with the SDP answer and the session Location.
+func (s *Server) publish(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	token, ok := s.token(name)
+	token, ok := s.allowed(name)
 	if !ok {
-		http.Error(w, "unknown stream", http.StatusNotFound)
+		httpError(w, stream.ErrNotFound)
 		return
 	}
-	if !authorized(r, token) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="whip"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
+	if !authorize(w, r, token) {
 		return
 	}
-
-	p := &publish{started: time.Now()}
-	s.mu.Lock()
-	if _, busy := s.streams[name]; busy {
-		s.mu.Unlock()
-		http.Error(w, "stream is already being published", http.StatusConflict)
+	st, err := s.hub.Reserve(name)
+	if err != nil {
+		httpError(w, err)
 		return
 	}
-	s.streams[name] = p
-	s.mu.Unlock()
-
-	rw := &statusWriter{ResponseWriter: w, allow: s.corsOrigin(r.Header.Get("Origin"))}
-	s.wg.Add(1) // done by onPublish
+	rw := newStatusWriter(w)
 	s.whip.ServeHTTP(rw, r)
 	if rw.status != http.StatusCreated {
-		s.wg.Done()
-		s.remove(name, p)
-		log.Printf("%s: publish from %s rejected: %d", name, r.RemoteAddr, rw.status)
+		s.hub.Release(st)
+		log.Printf("stream %q: publish from %s refused: %d", name, r.RemoteAddr, rw.status)
 	}
 }
 
-// statusWriter records the status of the WHIP response and keeps the
-// server's CORS policy over the endpoint's own headers.
+// onPublish runs a session the WHIP server answered, on the stream that
+// publish reserved for it.
+func (s *Server) onPublish(sess *whip.Session) {
+	name := strings.TrimPrefix(sess.Path(), "/whip/")
+	st, ok := s.hub.Get(name)
+	if !ok || st.Session() != nil {
+		sess.Close()
+		return
+	}
+	log.Printf("stream %q: publisher %s from %s", name, sess.ID(), sess.RemoteAddr())
+	s.hub.Publish(st, sess)
+}
+
+// hangup is the WHIP session DELETE. It needs the stream's token too.
+func (s *Server) hangup(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.hub.Get(r.PathValue("name"))
+	if !ok {
+		httpError(w, errNoSession)
+		return
+	}
+	if sess := st.Session(); sess == nil || sess.ID() != r.PathValue("id") {
+		httpError(w, errNoSession)
+		return
+	}
+	if !authorize(w, r, st.Token()) {
+		return
+	}
+	s.whip.ServeHTTP(newStatusWriter(w), r)
+}
+
+// trickle answers PATCH: trickle ICE and ICE restarts are optional in
+// WHIP, and the answer already carries every candidate.
+func (s *Server) trickle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Allow", "OPTIONS, POST, DELETE")
+	http.Error(w, "trickle ICE is not supported", http.StatusMethodNotAllowed)
+}
+
+// statusWriter records the status of a WHIP response. The WHIP server
+// sets its own CORS headers; the ones ServeHTTP set from config.json win.
 type statusWriter struct {
 	http.ResponseWriter
 	status int
-	allow  string
+	cors   http.Header
+}
+
+var corsHeaders = []string{"Access-Control-Allow-Origin", "Access-Control-Allow-Methods", "Access-Control-Allow-Headers", "Access-Control-Expose-Headers"}
+
+func newStatusWriter(w http.ResponseWriter) *statusWriter {
+	cors := http.Header{}
+	for _, k := range corsHeaders {
+		if v := w.Header().Values(k); v != nil {
+			cors[k] = v
+		}
+	}
+	return &statusWriter{ResponseWriter: w, cors: cors}
 }
 
 func (w *statusWriter) WriteHeader(code int) {
 	if w.status == 0 {
 		w.status = code
 		h := w.Header()
-		h.Del("Access-Control-Allow-Origin")
-		h.Del("Access-Control-Allow-Methods")
-		h.Del("Access-Control-Allow-Headers")
-		if w.allow != "" {
-			h.Set("Access-Control-Allow-Origin", w.allow)
+		for _, k := range corsHeaders {
+			h.Del(k)
+			if v := w.cors[k]; v != nil {
+				h[k] = v
+			}
 		}
 	}
 	w.ResponseWriter.WriteHeader(code)
@@ -273,139 +336,20 @@ func (w *statusWriter) Write(b []byte) (int, error) {
 	return w.ResponseWriter.Write(b)
 }
 
-// onPublish runs for every answered session: it takes the reservation
-// made by handlePublish and feeds the packets into a new HLS muxer until
-// the publisher goes away.
-func (s *Server) onPublish(sess Session) {
-	defer s.wg.Done()
-	defer sess.Close()
-
-	name := strings.TrimPrefix(sess.Path(), "/whip/")
-	s.mu.Lock()
-	p := s.streams[name]
-	if p == nil || p.sess != nil {
-		s.mu.Unlock()
-		log.Printf("%s: session %s has no reservation, closing", name, sess.ID())
+// hls serves the playlist, init segment and media of a live stream.
+func (s *Server) hls(w http.ResponseWriter, r *http.Request) {
+	st, ok := s.hub.Get(r.PathValue("name"))
+	if !ok {
+		httpError(w, stream.ErrNotFound)
 		return
 	}
-	p.mu.Lock()
-	p.sess = sess
-	p.mu.Unlock()
-	s.mu.Unlock()
-	defer s.remove(name, p)
-	log.Printf("%s: publisher %s connecting", name, sess.ID())
-
-	codecs, err := sess.Streams()
-	if err != nil {
-		log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
-		return
-	}
-	m, err := s.newMuxer(p, codecs)
-	if err != nil {
-		log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
-		return
-	}
-	defer func() { m.Close() }()
-	log.Printf("%s: live, codecs %s", name, m.Codecs())
-
-	for {
-		pkt, err := sess.ReadPacket()
-		if errors.Is(err, errCodecChanged) {
-			// New SPS/PPS, e.g. the publisher changed resolution. The
-			// old init segment cannot decode it: start a new muxer, and
-			// players reload (hls.js sees the playlist restart).
-			if codecs, err = sess.Streams(); err == nil {
-				m.Close()
-				if m, err = s.newMuxer(p, codecs); err == nil {
-					log.Printf("%s: codecs changed to %s", name, m.Codecs())
-					continue
-				}
-			}
-		}
-		if err != nil {
-			if !errors.Is(err, io.EOF) {
-				log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
-			}
-			break
-		}
-		if err := m.WritePacket(pkt); err != nil {
-			log.Printf("%s: hls: %v", name, err)
-			break
-		}
-	}
-	log.Printf("%s: publisher %s gone after %s", name, sess.ID(), time.Since(p.started).Round(time.Second))
-}
-
-// newMuxer creates the HLS muxer of a publisher and makes it the one
-// players get.
-func (s *Server) newMuxer(p *publish, codecs []av.CodecData) (*hls.Muxer, error) {
-	m, err := hls.NewMuxer(codecs, hls.Options{
-		SegmentDuration: seconds(s.cfg.Server.SegmentDuration),
-		PartDuration:    seconds(s.cfg.Server.PartDuration),
-	})
-	if err != nil {
-		return nil, err
-	}
-	p.mu.Lock()
-	p.hls, p.codecs = m, m.Codecs()
-	p.mu.Unlock()
-	return m, nil
-}
-
-func (s *Server) remove(name string, p *publish) {
-	s.mu.Lock()
-	if s.streams[name] == p {
-		delete(s.streams, name)
-	}
-	s.mu.Unlock()
-}
-
-// live returns the publisher of a stream and its muxer, nil if none.
-func (s *Server) live(name string) (*publish, *hls.Muxer) {
-	s.mu.Lock()
-	p := s.streams[name]
-	s.mu.Unlock()
-	if p == nil {
-		return nil, nil
-	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p, p.hls
-}
-
-// handleHangup is the WHIP session DELETE. The stream's token is checked
-// here, then the WHIP endpoint ends the session.
-func (s *Server) handleHangup(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	p, _ := s.live(name)
-	var sess Session
-	if p != nil {
-		p.mu.Lock()
-		sess = p.sess
-		p.mu.Unlock()
-	}
-	if sess == nil || sess.ID() != r.PathValue("id") {
-		http.NotFound(w, r)
-		return
-	}
-	if token, _ := s.token(name); !authorized(r, token) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="whip"`)
-		http.Error(w, "unauthorized", http.StatusUnauthorized)
-		return
-	}
-	s.whip.ServeHTTP(&statusWriter{ResponseWriter: w, allow: s.corsOrigin(r.Header.Get("Origin"))}, r)
-}
-
-// handleHLS serves the playlist, init segment and media of a live stream.
-func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
-	_, m := s.live(r.PathValue("name"))
+	m := st.Muxer()
 	if m == nil {
-		http.Error(w, "stream is not live", http.StatusNotFound)
+		httpError(w, stream.ErrNotLive)
 		return
 	}
 	r2 := r.Clone(r.Context())
-	r2.URL.Path = r.PathValue("file")
-	r2.URL.RawPath = ""
+	r2.URL.Path, r2.URL.RawPath = r.PathValue("file"), ""
 	m.ServeHTTP(w, r2)
 }
 
@@ -419,68 +363,83 @@ type StreamInfo struct {
 	WHIP   string `json:"whip"`
 }
 
-// names lists the configured streams and the live ones, sorted.
-func (s *Server) names() []string {
-	set := map[string]bool{}
-	for n := range s.cfg.Streams {
-		set[n] = true
-	}
-	s.mu.Lock()
-	for n := range s.streams {
-		set[n] = true
-	}
-	s.mu.Unlock()
-	names := make([]string, 0, len(set))
-	for n := range set {
-		names = append(names, n)
-	}
-	sort.Strings(names)
-	return names
-}
-
-// render executes a page template. A stream page needs a name that can
-// be published to.
-func (s *Server) render(w http.ResponseWriter, r *http.Request, file, page, name string) {
-	var token string
-	if name != "" {
-		var ok bool
-		if token, ok = s.token(name); !ok {
-			http.NotFound(w, r)
-			return
-		}
-	}
-	data := map[string]any{
-		"Title":   name,
-		"Page":    page,
-		"Stream":  name,
-		"Streams": s.names(),
-		"Token":   token != "",
-		"Embed":   r.URL.Query().Has("embed"),
-	}
-	if page == "grid" {
-		data["Title"] = "All streams"
-	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if err := s.tmpl.ExecuteTemplate(w, file, data); err != nil {
-		log.Printf("template %s: %v", file, err)
-	}
-}
-
-func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
+func (s *Server) streams(w http.ResponseWriter, r *http.Request) {
 	list := []StreamInfo{}
-	for _, n := range s.names() {
-		info := StreamInfo{Name: n, HLS: "/hls/" + n + "/index.m3u8", WHIP: "/whip/" + n}
-		if p, m := s.live(n); m != nil {
-			p.mu.Lock()
-			info.Live, info.Codecs = true, p.codecs
-			info.Since = p.started.UTC().Format(time.RFC3339)
-			p.mu.Unlock()
+	for _, name := range s.hub.Names() {
+		info := StreamInfo{Name: name, HLS: "/hls/" + name + "/index.m3u8", WHIP: "/whip/" + name}
+		if st, ok := s.hub.Get(name); ok && st.Muxer() != nil {
+			info.Live, info.Codecs = true, st.Codecs()
+			info.Since = st.Since().UTC().Format(time.RFC3339)
 		}
 		list = append(list, info)
 	}
-	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	json.NewEncoder(w).Encode(list)
+	writeJSON(w, http.StatusOK, list)
 }
 
-func seconds(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
+func (s *Server) iceServers() []whip.ICEServer {
+	if len(s.opts.ICEServers) == 0 {
+		return nil
+	}
+	return []whip.ICEServer{{URLs: s.opts.ICEServers, Username: s.opts.ICEUsername, Credential: s.opts.ICECredential}}
+}
+
+// ListenICE opens the single WebRTC port (config webrtc_port): UDP on every
+// interface, and TCP for ICE-TCP, so a publisher can connect where UDP is
+// blocked. Close both when done.
+func ListenICE(port int) (ice.UDPMux, ice.TCPMux, error) {
+	udp, err := ice.NewMultiUDPMuxFromPort(port)
+	if err != nil {
+		return nil, nil, fmt.Errorf("webrtc_port %d/udp: %w", port, err)
+	}
+	ln, err := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
+	if err != nil {
+		udp.Close()
+		return nil, nil, fmt.Errorf("webrtc_port %d/tcp: %w", port, err)
+	}
+	return udp, pion.NewICETCPMux(nil, ln, 32), nil
+}
+
+// configureICE puts the peer on the shared port, if there is one.
+func (s *Server) configureICE(se *pion.SettingEngine) {
+	if s.opts.ICEUDPMux == nil && s.opts.ICETCPMux == nil {
+		return
+	}
+	var nets []pion.NetworkType
+	if s.opts.ICEUDPMux != nil {
+		se.SetICEUDPMux(s.opts.ICEUDPMux)
+		nets = append(nets, pion.NetworkTypeUDP4, pion.NetworkTypeUDP6)
+	}
+	if s.opts.ICETCPMux != nil {
+		se.SetICETCPMux(s.opts.ICETCPMux)
+		nets = append(nets, pion.NetworkTypeTCP4, pion.NetworkTypeTCP6)
+	}
+	se.SetNetworkTypes(nets)
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(v)
+}
+
+func httpError(w http.ResponseWriter, err error) {
+	http.Error(w, err.Error(), statusOf(err))
+}
+
+var (
+	errUnauthorized = errors.New("unauthorized")
+	errNoSession    = errors.New("session not found")
+)
+
+func statusOf(err error) int {
+	switch {
+	case errors.Is(err, stream.ErrNotFound), errors.Is(err, stream.ErrNotLive), errors.Is(err, errNoSession):
+		return http.StatusNotFound
+	case errors.Is(err, errUnauthorized):
+		return http.StatusUnauthorized
+	case errors.Is(err, stream.ErrBusy):
+		return http.StatusConflict
+	}
+	return http.StatusInternalServerError
+}

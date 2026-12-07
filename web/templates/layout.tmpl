@@ -23,8 +23,8 @@
     <p class="hidden text-sm text-slate-500 sm:block">WHIP in, HLS out</p>
     <nav class="ml-auto flex items-center gap-0.5 whitespace-nowrap text-sm sm:gap-1">
       {{- if .Stream }}
-      <a href="/play/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "play" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Watch</a>
-      <a href="/publish/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "publish" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Publish</a>
+      <a href="/stream/player/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "play" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Watch</a>
+      <a href="/stream/publish/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "publish" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Publish</a>
       {{- end }}
       {{- if gt (len .Streams) 1 }}
       <a href="/grid" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "grid" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">All streams</a>
@@ -40,7 +40,7 @@
   {{- if .Streams }}
   <nav class="flex gap-1 overflow-x-auto pb-1 text-sm lg:flex-col lg:overflow-visible">
     {{- range .Streams }}
-    <a href="/{{ $.Page }}/{{ . }}" data-stream="{{ . }}"
+    <a href="/stream/{{ if eq $.Page "publish" }}publish{{ else }}player{{ end }}/{{ . }}" data-stream="{{ . }}"
        class="flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 transition {{ if eq . $.Stream }}bg-white font-medium text-slate-900 shadow-sm ring-1 ring-slate-200{{ else }}text-slate-500 hover:bg-white hover:text-slate-900{{ end }}">
       <span class="stream-dot size-2 shrink-0 rounded-full bg-slate-300"></span>
       <span class="truncate">{{ . }}</span>

@@ -1,12 +1,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -18,41 +14,46 @@ import (
 	"time"
 
 	"github.com/deepch/vdk/av"
-	"github.com/deepch/vdk/codec"
 	"github.com/deepch/vdk/codec/h264parser"
-	"github.com/deepch/vdk/codec/opusparser"
-	"github.com/deepch/vdk/format/hls"
+	"github.com/deepch/vdk/format/whip"
 
-	"github.com/deepch/WHIPtoHLS/internal/config"
+	"github.com/deepch/WHIPtoHLS/internal/stream"
 )
 
-// clip is testdata/test.h264: 2 s, 25 fps, a key frame every 10 frames.
-func clip(t *testing.T) ([]av.CodecData, []av.Packet) {
+// clip is ../stream/testdata/test.h264: 2 s, 25 fps, a key frame every 10
+// frames. It returns the codecs and packets, and the raw Annex B access
+// units (SPS and PPS in front of key frames) for a real publisher.
+func clip(t testing.TB) ([]av.CodecData, []av.Packet, [][]byte) {
 	t.Helper()
-	raw, err := os.ReadFile("testdata/test.h264")
+	raw, err := os.ReadFile("../stream/testdata/test.h264")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var sps, pps []byte
+	var sps, pps, cur []byte
 	var pkts []av.Packet
-	var au [][]byte
+	var aus, au [][]byte
 	key := false
 	flush := func() {
-		if len(au) == 0 {
-			return
+		if len(au) > 0 {
+			var b []byte
+			for _, n := range au {
+				b = append(append(b, 0, 0, 0, 1), n...)
+			}
+			pkts = append(pkts, av.Packet{IsKeyFrame: key, Data: b, Time: time.Duration(len(pkts)) * 40 * time.Millisecond})
 		}
-		var b []byte
-		for _, n := range au {
-			b = append(append(b, 0, 0, 0, 1), n...)
+		if len(cur) > 0 {
+			aus = append(aus, cur)
 		}
-		pkts = append(pkts, av.Packet{IsKeyFrame: key, Data: b, Time: time.Duration(len(pkts)) * 40 * time.Millisecond})
-		au, key = nil, false
+		au, key, cur = nil, false, nil
 	}
 	nalus, _ := h264parser.SplitNALUs(raw)
 	for _, n := range nalus {
-		switch typ := n[0] & 0x1f; typ {
-		case 9:
+		typ := n[0] & 0x1f
+		if typ == 9 {
 			flush()
+		}
+		cur = append(append(cur, 0, 0, 0, 1), n...)
+		switch typ {
 		case 7:
 			sps = n
 		case 8:
@@ -67,157 +68,116 @@ func clip(t *testing.T) ([]av.CodecData, []av.Packet) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return []av.CodecData{cd}, pkts
+	return []av.CodecData{cd}, pkts, aus
 }
 
-// fakeSession plays packets, then blocks until closed. Without codecs,
-// Streams blocks until closed (a publisher that never sends media).
-type fakeSession struct {
-	id, path string
-	codecs   []av.CodecData
-	pkts     chan av.Packet
-	once     sync.Once
-	closed   chan struct{}
-
-	// changeAt > 0 reports errCodecChanged before packet changeAt.
-	changeAt, read int
+// session is a fake publisher: it plays packets, then waits for Close.
+type session struct {
+	id     string
+	codecs []av.CodecData
+	pkts   []av.Packet
+	once   sync.Once
+	closed chan struct{}
 }
 
-func (f *fakeSession) ID() string   { return f.id }
-func (f *fakeSession) Path() string { return f.path }
-
-func (f *fakeSession) Streams() ([]av.CodecData, error) {
-	if f.codecs == nil {
-		<-f.closed
-		return nil, errors.New("no media")
-	}
-	return f.codecs, nil
-}
-
-func (f *fakeSession) ReadPacket() (av.Packet, error) {
-	if f.changeAt > 0 && f.read == f.changeAt {
-		f.changeAt = 0
-		return av.Packet{}, errCodecChanged
-	}
-	f.read++
-	select {
-	case p := <-f.pkts:
+func (s *session) ID() string                       { return s.id }
+func (s *session) Streams() ([]av.CodecData, error) { return s.codecs, nil }
+func (s *session) Close() error                     { s.once.Do(func() { close(s.closed) }); return nil }
+func (s *session) ReadPacket() (av.Packet, error) {
+	if len(s.pkts) > 0 {
+		p := s.pkts[0]
+		s.pkts = s.pkts[1:]
 		return p, nil
-	case <-f.closed:
-		return av.Packet{}, io.EOF
 	}
+	<-s.closed
+	return av.Packet{}, io.EOF
 }
 
-func (f *fakeSession) Close() error {
-	f.once.Do(func() { close(f.closed) })
-	return nil
-}
-
-// fakeWHIP behaves like vdk format/whip.Server on the wire.
+// fakeWHIP stands in for the vdk WHIP server: it records requests,
+// refuses POSTs (a real session needs WebRTC, see e2e_test.go) and ends
+// sessions on DELETE.
 type fakeWHIP struct {
-	codecs    []av.CodecData
-	pkts      []av.Packet
-	changeAt  int
-	onPublish func(Session)
-
 	mu       sync.Mutex
-	n        int
-	sessions map[string]*fakeSession
+	requests []string
+	hangup   func()
 }
 
 func (f *fakeWHIP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.requests = append(f.requests, r.Method+" "+r.URL.Path)
+	f.mu.Unlock()
 	w.Header().Set("Access-Control-Allow-Origin", "*") // as format/whip does
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	switch r.Method {
-	case "DELETE":
-		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
-		s := f.sessions[id]
-		if s == nil {
-			http.NotFound(w, r)
-			return
+	if r.Method == http.MethodDelete {
+		if f.hangup != nil {
+			f.hangup()
 		}
-		s.Close()
-		delete(f.sessions, id)
+		w.WriteHeader(http.StatusOK)
 		return
-	case "POST":
-		if r.Header.Get("Content-Type") != "application/sdp" {
-			http.Error(w, "Content-Type must be application/sdp", http.StatusUnsupportedMediaType)
-			return
-		}
-		b, _ := io.ReadAll(r.Body)
-		if !strings.HasPrefix(string(b), "v=0") {
-			http.Error(w, "bad offer", http.StatusBadRequest)
-			return
-		}
-		f.n++
-		s := &fakeSession{id: fmt.Sprint("s", f.n), path: r.URL.Path, codecs: f.codecs, pkts: make(chan av.Packet, len(f.pkts)), closed: make(chan struct{}), changeAt: f.changeAt}
-		for _, p := range f.pkts {
-			s.pkts <- p
-		}
-		f.sessions[s.id] = s
-		w.Header().Set("Location", r.URL.Path+"/"+s.id)
-		w.Header().Set("Content-Type", "application/sdp")
-		w.WriteHeader(http.StatusCreated)
-		io.WriteString(w, "v=0\r\nanswer\r\n")
-		go f.onPublish(s)
 	}
+	http.Error(w, "bad offer", http.StatusBadRequest)
 }
 
-func (f *fakeWHIP) Close() error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	for _, s := range f.sessions {
-		s.Close()
-	}
-	return nil
+func (f *fakeWHIP) Close() error { return nil }
+
+var web = fstest.MapFS{
+	"templates/index.tmpl":   {Data: []byte("index")},
+	"templates/player.tmpl":  {Data: []byte("player {{ .Stream }} {{ len .Streams }} {{ .Embed }}")},
+	"templates/publish.tmpl": {Data: []byte("publish {{ .Stream }} {{ .Token }}")},
+	"templates/grid.tmpl":    {Data: []byte("grid {{ range .Streams }}{{ . }} {{ end }}")},
+	"static/js/app.js":       {Data: []byte("js")},
 }
 
-func newServer(t *testing.T, cfgJSON string, codecs []av.CodecData, pkts []av.Packet) (*Server, *httptest.Server) {
+type env struct {
+	hub  *stream.Hub
+	whip *fakeWHIP
+	ts   *httptest.Server
+}
+
+func newEnv(t *testing.T, hopts stream.Options, opts Options, streams map[string]string) *env {
 	t.Helper()
-	cfg, _, err := config.Parse([]byte(cfgJSON))
-	if err != nil {
-		t.Fatal(err)
-	}
 	ctx, cancel := context.WithCancel(context.Background())
-	web := fstest.MapFS{
-		"templates/player.tmpl":  {Data: []byte("player {{ .Stream }} {{ len .Streams }}")},
-		"templates/publish.tmpl": {Data: []byte("publish {{ .Stream }} {{ .Token }}")},
-		"templates/grid.tmpl":    {Data: []byte("grid {{ len .Streams }}")},
-		"static/js/app.js":       {Data: []byte("js")},
+	if hopts.SegmentDuration == 0 {
+		hopts.SegmentDuration = 500 * time.Millisecond
 	}
-	s, err := New(ctx, Options{
-		Config: cfg,
-		Web:    web,
-		NewWHIP: func(_ config.Server, onPublish func(Session)) WHIP {
-			return &fakeWHIP{codecs: codecs, pkts: pkts, onPublish: onPublish, sessions: map[string]*fakeSession{}}
-		},
-	})
+	hub := stream.NewHub(ctx, hopts)
+	for name, token := range streams {
+		if err := hub.Add(name, stream.Config{Token: token}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e := &env{hub: hub, whip: &fakeWHIP{}}
+	opts.NewWHIP = func(whip.Options) WHIP { return e.whip }
+	if opts.Web == nil {
+		opts.Web = web
+	}
+	srv, err := New(ctx, hub, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(s)
-	t.Cleanup(func() {
-		ts.Close()
-		cancel()
-		s.Wait()
-	})
-	return s, ts
+	e.ts = httptest.NewServer(srv)
+	t.Cleanup(func() { e.ts.Close(); cancel(); hub.Wait() })
+	return e
 }
 
-func isLive(s *Server, name string) bool {
-	p, _ := s.live(name)
-	return p != nil
+// live publishes the clip to a stream directly through the hub.
+func (e *env) live(t *testing.T, name string) *session {
+	t.Helper()
+	st, err := e.hub.Reserve(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	codecs, pkts, _ := clip(t)
+	sess := &session{id: "s1", codecs: codecs, pkts: pkts, closed: make(chan struct{})}
+	go e.hub.Publish(st, sess)
+	waitFor(t, "live", func() bool { return st.Muxer() != nil })
+	return sess
 }
 
-func do(t *testing.T, method, url, ctype, token, body string) (*http.Response, string) {
+func do(t *testing.T, method, url string, header map[string]string, body string) (*http.Response, string) {
 	t.Helper()
 	req, _ := http.NewRequest(method, url, strings.NewReader(body))
-	if ctype != "" {
-		req.Header.Set("Content-Type", ctype)
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	for k, v := range header {
+		req.Header.Set(k, v)
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -239,205 +199,173 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 	}
 }
 
-const cfgDemo = `{"server": {"segment_duration": 0.5}, "streams": {"demo": {"token": "secret"}}}`
+var sdp = map[string]string{"Content-Type": "application/sdp", "Authorization": "Bearer secret"}
 
-func TestPublishToHLS(t *testing.T) {
-	codecs, pkts := clip(t)
-	s, ts := newServer(t, cfgDemo, codecs, pkts)
+func TestPublishRefused(t *testing.T) {
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": "secret", "open": ""})
+	for _, c := range []struct {
+		name, path, token string
+		want              int
+	}{
+		{"unknown stream", "/whip/other", "secret", 404},
+		{"bad name", "/whip/a%20b", "secret", 404},
+		{"no token", "/whip/demo", "", 401},
+		{"wrong token", "/whip/demo", "nope", 401},
+		{"refused by WHIP", "/whip/demo", "secret", 400},
+		{"open stream, refused by WHIP", "/whip/open", "", 400},
+	} {
+		h := map[string]string{"Content-Type": "application/sdp"}
+		if c.token != "" {
+			h["Authorization"] = "Bearer " + c.token
+		}
+		resp, body := do(t, "POST", e.ts.URL+c.path, h, "v=0")
+		if resp.StatusCode != c.want {
+			t.Errorf("%s: %d %s, want %d", c.name, resp.StatusCode, body, c.want)
+		}
+		if c.want == 401 && resp.Header.Get("WWW-Authenticate") == "" {
+			t.Errorf("%s: no WWW-Authenticate", c.name)
+		}
+	}
+	// A refused offer releases the name, and only checked requests reach
+	// the WHIP server.
+	if st, err := e.hub.Reserve("demo"); err != nil {
+		t.Errorf("reservation kept after a refused offer: %v", err)
+	} else {
+		e.hub.Release(st)
+	}
+	if got := strings.Join(e.whip.requests, ","); got != "POST /whip/demo,POST /whip/open" {
+		t.Errorf("WHIP server got %s", got)
+	}
+}
 
-	// Not live yet.
-	if resp, _ := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", ""); resp.StatusCode != 404 {
-		t.Fatalf("before publish: %d", resp.StatusCode)
-	}
-
-	resp, body := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", "v=0\r\noffer\r\n")
-	if resp.StatusCode != 201 {
-		t.Fatalf("publish: %d %s", resp.StatusCode, body)
-	}
-	if ct := resp.Header.Get("Content-Type"); ct != "application/sdp" {
-		t.Errorf("answer Content-Type %q", ct)
-	}
-	if !strings.Contains(body, "answer") {
-		t.Errorf("answer body %q", body)
-	}
-	loc := resp.Header.Get("Location")
-	if !strings.HasPrefix(loc, "/whip/demo/") {
-		t.Fatalf("Location %q", loc)
-	}
-
-	// A second publisher to the same name is refused.
-	if resp, _ := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", "v=0\r\n"); resp.StatusCode != 409 {
+func TestPublishBusy(t *testing.T) {
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": "secret"})
+	e.live(t, "demo")
+	if resp, _ := do(t, "POST", e.ts.URL+"/whip/demo", sdp, "v=0"); resp.StatusCode != 409 {
 		t.Errorf("second publisher: %d", resp.StatusCode)
 	}
+}
 
-	// The clip is 2 s with a key frame every 0.4 s, so 0.5 s segments
-	// complete at once.
-	waitFor(t, "playlist", func() bool {
-		resp, body := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", "")
-		return resp.StatusCode == 200 && strings.Contains(body, "#EXTM3U")
+func TestHLS(t *testing.T) {
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": "", "idle": ""})
+	if resp, _ := do(t, "GET", e.ts.URL+"/hls/demo/index.m3u8", nil, ""); resp.StatusCode != 404 {
+		t.Errorf("before publish: %d", resp.StatusCode)
+	}
+	e.live(t, "demo")
+	var playlist string
+	waitFor(t, "segments", func() bool {
+		resp, body := do(t, "GET", e.ts.URL+"/hls/demo/index.m3u8", nil, "")
+		playlist = body
+		return resp.StatusCode == 200 && strings.Contains(body, "seg/1.m4s")
 	})
-	resp, body = do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", "")
-	if !strings.Contains(body, "#EXT-X-MAP") || !strings.Contains(body, "seg/0.m4s") {
-		t.Errorf("playlist:\n%s", body)
+	if !strings.Contains(playlist, `#EXT-X-MAP:URI="init.mp4"`) {
+		t.Errorf("playlist:\n%s", playlist)
 	}
 	for _, f := range []string{"init.mp4", "seg/0.m4s"} {
-		resp, body := do(t, "GET", ts.URL+"/hls/demo/"+f, "", "", "")
+		resp, body := do(t, "GET", e.ts.URL+"/hls/demo/"+f, nil, "")
 		if resp.StatusCode != 200 || len(body) < 100 {
 			t.Errorf("%s: %d, %d bytes", f, resp.StatusCode, len(body))
 		}
 	}
+	for _, path := range []string{"/hls/idle/index.m3u8", "/hls/nope/index.m3u8"} {
+		if resp, _ := do(t, "GET", e.ts.URL+path, nil, ""); resp.StatusCode != 404 {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
+	}
 
-	resp, body = do(t, "GET", ts.URL+"/api/streams", "", "", "")
+	resp, body := do(t, "GET", e.ts.URL+"/api/streams", nil, "")
 	var list []StreamInfo
-	if err := json.Unmarshal([]byte(body), &list); err != nil || len(list) != 1 || !list[0].Live || !strings.HasPrefix(list[0].Codecs, "avc1.") {
-		t.Errorf("api/streams: %v %s", err, body)
+	if err := json.Unmarshal([]byte(body), &list); err != nil || resp.Header.Get("Content-Type") != "application/json" {
+		t.Fatalf("api/streams: %v %s", err, body)
 	}
+	if len(list) != 2 || list[0].Name != "demo" || !list[0].Live || !strings.HasPrefix(list[0].Codecs, "avc1.") || list[1].Live {
+		t.Errorf("api/streams: %s", body)
+	}
+}
 
-	// DELETE needs the token too, then ends the stream.
-	if resp, _ := do(t, "DELETE", ts.URL+loc, "", "", ""); resp.StatusCode != 401 {
-		t.Errorf("DELETE without token: %d", resp.StatusCode)
+func TestHangup(t *testing.T) {
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": "secret"})
+	sess := e.live(t, "demo")
+	e.whip.hangup = func() { sess.Close() }
+	auth := map[string]string{"Authorization": "Bearer secret"}
+	if resp, _ := do(t, "DELETE", e.ts.URL+"/whip/demo/other", auth, ""); resp.StatusCode != 404 {
+		t.Errorf("wrong session: %d", resp.StatusCode)
 	}
-	if resp, _ := do(t, "DELETE", ts.URL+loc, "", "secret", ""); resp.StatusCode != 200 {
+	if resp, _ := do(t, "DELETE", e.ts.URL+"/whip/demo/s1", nil, ""); resp.StatusCode != 401 {
+		t.Errorf("no token: %d", resp.StatusCode)
+	}
+	if resp, _ := do(t, "DELETE", e.ts.URL+"/whip/demo/s1", auth, ""); resp.StatusCode != 200 {
 		t.Errorf("DELETE: %d", resp.StatusCode)
 	}
-	waitFor(t, "stream gone", func() bool { return !isLive(s, "demo") })
-	if resp, _ := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", ""); resp.StatusCode != 404 {
-		t.Errorf("after hangup: %d", resp.StatusCode)
-	}
-	if resp, _ := do(t, "DELETE", ts.URL+loc, "", "secret", ""); resp.StatusCode != 404 {
+	st, _ := e.hub.Get("demo")
+	waitFor(t, "publisher gone", func() bool { return st.Session() == nil })
+	if resp, _ := do(t, "DELETE", e.ts.URL+"/whip/demo/s1", auth, ""); resp.StatusCode != 404 {
 		t.Errorf("second DELETE: %d", resp.StatusCode)
 	}
-}
-
-func TestPublishRejected(t *testing.T) {
-	_, ts := newServer(t, cfgDemo, nil, nil)
-	for _, c := range []struct {
-		name, path, ctype, token, body string
-		want                           int
-	}{
-		{"unknown stream", "/whip/other", "application/sdp", "secret", "v=0", 404},
-		{"bad name", "/whip/a%20b", "application/sdp", "secret", "v=0", 404},
-		{"no token", "/whip/demo", "application/sdp", "", "v=0", 401},
-		{"wrong token", "/whip/demo", "application/sdp", "nope", "v=0", 401},
-		{"wrong type", "/whip/demo", "text/plain", "secret", "v=0", 415},
-		{"empty", "/whip/demo", "application/sdp", "secret", "", 400},
-		{"not sdp", "/whip/demo", "application/sdp", "secret", "hello", 400},
-	} {
-		if resp, body := do(t, "POST", ts.URL+c.path, c.ctype, c.token, c.body); resp.StatusCode != c.want {
-			t.Errorf("%s: %d %s, want %d", c.name, resp.StatusCode, body, c.want)
-		}
-	}
-}
-
-func TestShutdownHangsUp(t *testing.T) {
-	// A publisher that never sends media keeps the name until shutdown.
-	s, ts := newServer(t, `{"server": {"any_stream": true}}`, nil, nil)
-	if resp, body := do(t, "POST", ts.URL+"/whip/cam1", "application/sdp", "", "v=0"); resp.StatusCode != 201 {
-		t.Fatalf("publish: %d %s", resp.StatusCode, body)
-	}
-	if !isLive(s, "cam1") {
-		t.Fatal("not registered")
-	}
-	if resp, _ := do(t, "POST", ts.URL+"/whip/cam1", "application/sdp", "", "v=0"); resp.StatusCode != 409 {
-		t.Errorf("second publisher: %d", resp.StatusCode)
-	}
-	// Cleanup cancels the context and Wait must return.
-}
-
-func TestCORSAndPages(t *testing.T) {
-	_, ts := newServer(t, `{"server": {"cross_origin_domains": ["https://a.example"]}, "streams": {"demo": {}}}`, nil, nil)
-	req, _ := http.NewRequest("OPTIONS", ts.URL+"/whip/demo", nil)
-	req.Header.Set("Origin", "https://a.example")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != 204 || resp.Header.Get("Access-Control-Allow-Origin") != "https://a.example" {
-		t.Errorf("preflight: %d %q", resp.StatusCode, resp.Header.Get("Access-Control-Allow-Origin"))
-	}
-	if !strings.Contains(resp.Header.Get("Access-Control-Expose-Headers"), "Location") {
-		t.Error("Location not exposed")
-	}
-	req.Header.Set("Origin", "https://evil.example")
-	resp, _ = http.DefaultClient.Do(req)
-	resp.Body.Close()
-	if resp.StatusCode != 403 {
-		t.Errorf("foreign preflight: %d", resp.StatusCode)
-	}
-
-	for path, want := range map[string]string{"/": "player demo 1", "/play/demo": "player demo 1", "/publish/demo": "publish demo false", "/grid": "grid 1", "/static/js/app.js": "js"} {
-		if resp, body := do(t, "GET", ts.URL+path, "", "", ""); resp.StatusCode != 200 || body != want {
-			t.Errorf("%s: %d %q", path, resp.StatusCode, body)
-		}
-	}
-	if resp, _ := do(t, "GET", ts.URL+"/play/other", "", "", ""); resp.StatusCode != 404 {
-		t.Errorf("unknown stream page: %d", resp.StatusCode)
-	}
-	if resp, _ := do(t, "PATCH", ts.URL+"/whip/demo/x", "application/trickle-ice-sdpfrag", "", ""); resp.StatusCode != 405 {
+	if resp, _ := do(t, "PATCH", e.ts.URL+"/whip/demo/s1", nil, ""); resp.StatusCode != 405 {
 		t.Errorf("PATCH: %d", resp.StatusCode)
 	}
 }
 
-// format/whip may hand over G.711 audio; HLS drops it and keeps the video.
-func TestG711IsDropped(t *testing.T) {
-	codecs, pkts := clip(t)
-	codecs = append(codecs, codec.NewPCMAlawCodecData())
-	pkts = append([]av.Packet{{Idx: 1, Data: make([]byte, 160)}}, pkts...)
-	s, ts := newServer(t, cfgDemo, codecs, pkts)
-	if resp, body := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", "v=0"); resp.StatusCode != 201 {
-		t.Fatalf("publish: %d %s", resp.StatusCode, body)
+func TestCORS(t *testing.T) {
+	// Any origin by default.
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": ""})
+	resp, _ := do(t, "POST", e.ts.URL+"/whip/demo", map[string]string{"Content-Type": "application/sdp", "Origin": "https://a.example"}, "v=0")
+	if resp.Header.Get("Access-Control-Allow-Origin") != "*" || resp.Header.Get("Access-Control-Expose-Headers") != "Location" {
+		t.Errorf("default CORS: %v", resp.Header)
 	}
-	waitFor(t, "live", func() bool { _, m := s.live("demo"); return m != nil })
-	_, m := s.live("demo")
-	if c := m.Codecs(); !strings.HasPrefix(c, "avc1.") || strings.Contains(c, ",") {
-		t.Errorf("codecs %q", c)
+
+	e = newEnv(t, stream.Options{}, Options{CORSOrigins: []string{"https://a.example"}}, map[string]string{"demo": ""})
+	resp, _ = do(t, "OPTIONS", e.ts.URL+"/whip/demo", map[string]string{"Origin": "https://a.example"}, "")
+	if resp.StatusCode != 204 || resp.Header.Get("Access-Control-Allow-Origin") != "https://a.example" || resp.Header.Get("Access-Control-Allow-Credentials") != "true" {
+		t.Errorf("preflight: %d %v", resp.StatusCode, resp.Header)
 	}
-	if resp, _ := do(t, "GET", ts.URL+"/hls/demo/seg/0.m4s", "", "", ""); resp.StatusCode != 200 {
-		t.Errorf("segment: %d", resp.StatusCode)
+	if !strings.Contains(resp.Header.Get("Access-Control-Allow-Methods"), "DELETE") {
+		t.Errorf("methods %q", resp.Header.Get("Access-Control-Allow-Methods"))
+	}
+	// The WHIP server sets "*" itself; config.json wins.
+	resp, _ = do(t, "POST", e.ts.URL+"/whip/demo", map[string]string{"Content-Type": "application/sdp", "Origin": "https://evil.example"}, "v=0")
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Errorf("foreign origin allowed: %q", got)
 	}
 }
 
-// The Opus dOps box must carry the input sample rate: Chrome refuses an
-// init segment with 0 (fixed in vdk v0.0.33, deepch/vdk#151).
-func TestOpusInitPlaysInChrome(t *testing.T) {
-	codecs, _ := clip(t)
-	m, err := hls.NewMuxer(append(codecs, opusparser.NewCodecData(2)), hls.Options{})
+func TestPages(t *testing.T) {
+	e := newEnv(t, stream.Options{}, Options{}, map[string]string{"demo": "", "studio": "x"})
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	resp, err := client.Get(e.ts.URL + "/")
 	if err != nil {
 		t.Fatal(err)
 	}
-	init := m.Init()
-	i := bytes.Index(init, []byte("dOps"))
-	if i < 0 || binary.BigEndian.Uint32(init[i+8:]) != 48000 {
-		t.Fatalf("dOps: % x", init[i:])
+	resp.Body.Close()
+	if resp.StatusCode != 302 || resp.Header.Get("Location") != "/stream/player/demo" {
+		t.Errorf("/: %d %q", resp.StatusCode, resp.Header.Get("Location"))
 	}
-}
+	for path, want := range map[string]string{
+		"/stream/player/demo":         "player demo 2 false",
+		"/stream/player/demo?embed=1": "player demo 2 true",
+		"/stream/publish/studio":      "publish studio true",
+		"/stream/publish/demo":        "publish demo false",
+		"/grid":                       "grid demo studio ",
+		"/grid?streams=studio,nope":   "grid studio ",
+		"/static/js/app.js":           "js",
+	} {
+		if resp, body := do(t, "GET", e.ts.URL+path, nil, ""); resp.StatusCode != 200 || body != want {
+			t.Errorf("%s: %d %q, want %q", path, resp.StatusCode, body, want)
+		}
+	}
+	for _, path := range []string{"/stream/player/other", "/stream/publish/a%20b"} {
+		if resp, _ := do(t, "GET", e.ts.URL+path, nil, ""); resp.StatusCode != 404 {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
+	}
 
-// A codec change starts a new muxer; the stream stays live and the new
-// muxer makes segments from the packets after the change.
-func TestCodecChange(t *testing.T) {
-	codecs, pkts := clip(t)
-	cfg, _, _ := config.Parse([]byte(cfgDemo))
-	ctx, cancel := context.WithCancel(context.Background())
-	s, err := New(ctx, Options{Config: cfg, NewWHIP: func(_ config.Server, onPublish func(Session)) WHIP {
-		return &fakeWHIP{codecs: codecs, pkts: pkts, changeAt: 10, onPublish: onPublish, sessions: map[string]*fakeSession{}}
-	}})
-	if err != nil {
-		t.Fatal(err)
+	// Without streams, / is the empty page; any_stream opens any name.
+	e = newEnv(t, stream.Options{AnyStream: true}, Options{}, nil)
+	if resp, body := do(t, "GET", e.ts.URL+"/", nil, ""); resp.StatusCode != 200 || body != "index" {
+		t.Errorf("/ without streams: %d %q", resp.StatusCode, body)
 	}
-	ts := httptest.NewServer(s)
-	defer func() { ts.Close(); cancel(); s.Wait() }()
-	if resp, body := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", "v=0"); resp.StatusCode != 201 {
-		t.Fatalf("publish: %d %s", resp.StatusCode, body)
-	}
-	// The first 10 packets (0.4 s) cannot complete a 0.5 s segment; the 40
-	// after the change (key frames every 0.4 s) complete one in the new
-	// muxer.
-	waitFor(t, "a segment after the change", func() bool {
-		resp, body := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", "")
-		return resp.StatusCode == 200 && strings.Contains(body, "seg/0.m4s")
-	})
-	if !isLive(s, "demo") {
-		t.Error("stream ended on a codec change")
+	if resp, body := do(t, "GET", e.ts.URL+"/stream/player/cam", nil, ""); resp.StatusCode != 200 || body != "player cam 0 false" {
+		t.Errorf("any_stream page: %d %q", resp.StatusCode, body)
 	}
 }

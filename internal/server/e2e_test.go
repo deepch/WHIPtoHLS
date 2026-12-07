@@ -2,80 +2,56 @@ package server
 
 import (
 	"context"
-	"io"
-	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/deepch/vdk/codec/h264parser"
-	"github.com/deepch/vdk/format/whip"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
 
-	"github.com/deepch/WHIPtoHLS/internal/config"
+	"github.com/deepch/WHIPtoHLS/internal/stream"
 )
 
-func loopback(se *webrtc.SettingEngine) {
-	se.SetIncludeLoopbackCandidate(true)
-	se.SetNetworkTypes([]webrtc.NetworkType{webrtc.NetworkTypeUDP4})
-	se.SetICEMulticastDNSMode(0)
-}
-
-// accessUnits is testdata/test.h264 split into Annex B access units, SPS
-// and PPS kept in front of key frames as an encoder sends them.
-func accessUnits(t *testing.T) [][]byte {
-	raw, err := os.ReadFile("testdata/test.h264")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var aus [][]byte
-	var cur []byte
-	nalus, _ := h264parser.SplitNALUs(raw)
-	for _, n := range nalus {
-		if n[0]&0x1f == 9 && len(cur) > 0 {
-			aus, cur = append(aus, cur), nil
-		}
-		cur = append(append(cur, 0, 0, 0, 1), n...)
-	}
-	return append(aus, cur)
-}
-
-// TestEndToEnd publishes H.264 over real WebRTC through vdk format/whip
-// and reads the HLS segments back.
+// TestEndToEnd publishes H.264 over real WebRTC, through the vdk WHIP
+// server, and reads the HLS segments back.
 func TestEndToEnd(t *testing.T) {
 	if testing.Short() {
-		t.Skip("WebRTC on loopback")
+		t.Skip("real WebRTC")
 	}
-	cfg, _, err := config.Parse([]byte(`{"server": {"segment_duration": 0.5}, "streams": {"demo": {"token": "secret"}}}`))
+	endToEnd(t, Options{})
+}
+
+// TestEndToEndOnePort does the same with every peer on one port
+// (config webrtc_port).
+func TestEndToEndOnePort(t *testing.T) {
+	if testing.Short() {
+		t.Skip("real WebRTC")
+	}
+	udpMux, tcpMux, err := ListenICE(0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer udpMux.Close()
+	defer tcpMux.Close()
+	endToEnd(t, Options{ICEUDPMux: udpMux, ICETCPMux: tcpMux})
+}
+
+func endToEnd(t *testing.T, opts Options) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s, err := New(ctx, Options{Config: cfg, NewWHIP: func(_ config.Server, onPublish func(Session)) WHIP {
-		return whip.NewServer(whip.Options{
-			OnPublish:     func(s *whip.Session) { onPublish(s) },
-			NoDefaultSTUN: true,
-			Configure:     loopback,
-		})
-	}})
+	hub := stream.NewHub(ctx, stream.Options{SegmentDuration: 500 * time.Millisecond})
+	hub.Add("demo", stream.Config{Token: "secret"})
+	opts.KeyFrameInterval = 500 * time.Millisecond
+	srv, err := New(ctx, hub, opts)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ts := httptest.NewServer(s)
-	defer func() { ts.Close(); cancel(); s.Wait() }()
+	ts := httptest.NewServer(srv)
+	defer func() { ts.Close(); cancel(); hub.Wait() }()
 
 	// The publisher: a pion peer sending the clip at 25 fps, like OBS.
-	se := webrtc.SettingEngine{}
-	loopback(&se)
-	me := &webrtc.MediaEngine{}
-	if err := me.RegisterDefaultCodecs(); err != nil {
-		t.Fatal(err)
-	}
-	pc, err := webrtc.NewAPI(webrtc.WithMediaEngine(me), webrtc.WithSettingEngine(se)).NewPeerConnection(webrtc.Configuration{})
+	pc, err := webrtc.NewPeerConnection(webrtc.Configuration{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +65,7 @@ func TestEndToEnd(t *testing.T) {
 	pc.SetLocalDescription(offer)
 	<-gathered
 
-	resp, answer := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", pc.LocalDescription().SDP)
+	resp, answer := do(t, "POST", ts.URL+"/whip/demo", sdp, pc.LocalDescription().SDP)
 	if resp.StatusCode != 201 {
 		t.Fatalf("publish: %d %s", resp.StatusCode, answer)
 	}
@@ -97,10 +73,10 @@ func TestEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	_, _, aus := clip(t)
 	stop := make(chan struct{})
 	defer close(stop)
 	go func() {
-		aus := accessUnits(t)
 		tick := time.NewTicker(40 * time.Millisecond)
 		defer tick.Stop()
 		for i := 0; ; i++ {
@@ -113,17 +89,13 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}()
 
-	deadline := time.Now().Add(20 * time.Second)
 	var playlist string
+	deadline := time.Now().Add(20 * time.Second)
 	for {
-		r, err := http.Get(ts.URL + "/hls/demo/index.m3u8")
-		if err == nil {
-			b, _ := io.ReadAll(r.Body)
-			r.Body.Close()
-			if r.StatusCode == 200 && strings.Contains(string(b), "seg/1.m4s") {
-				playlist = string(b)
-				break
-			}
+		r, body := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", nil, "")
+		if r.StatusCode == 200 && strings.Contains(body, "seg/1.m4s") {
+			playlist = body
+			break
 		}
 		if time.Now().After(deadline) {
 			t.Fatal("no HLS segments from the WHIP publisher")
@@ -132,7 +104,7 @@ func TestEndToEnd(t *testing.T) {
 	}
 	t.Logf("playlist:\n%s", playlist)
 	for _, f := range []string{"init.mp4", "seg/0.m4s", "seg/1.m4s"} {
-		r, body := do(t, "GET", ts.URL+"/hls/demo/"+f, "", "", "")
+		r, body := do(t, "GET", ts.URL+"/hls/demo/"+f, nil, "")
 		if r.StatusCode != 200 || len(body) < 100 {
 			t.Errorf("%s: %d, %d bytes", f, r.StatusCode, len(body))
 		}
@@ -141,9 +113,10 @@ func TestEndToEnd(t *testing.T) {
 		}
 	}
 
-	// Hang up with DELETE; the stream goes away.
-	if r, _ := do(t, "DELETE", ts.URL+resp.Header.Get("Location"), "", "secret", ""); r.StatusCode != 200 {
+	// Hang up with DELETE; the stream goes idle.
+	if r, _ := do(t, "DELETE", ts.URL+resp.Header.Get("Location"), map[string]string{"Authorization": "Bearer secret"}, ""); r.StatusCode != 200 {
 		t.Errorf("DELETE: %d", r.StatusCode)
 	}
-	waitFor(t, "stream gone", func() bool { return !isLive(s, "demo") })
+	st, _ := hub.Get("demo")
+	waitFor(t, "stream idle", func() bool { return st.Session() == nil })
 }

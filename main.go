@@ -16,8 +16,11 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/pion/ice/v4"
+
 	"github.com/deepch/WHIPtoHLS/internal/config"
 	"github.com/deepch/WHIPtoHLS/internal/server"
+	"github.com/deepch/WHIPtoHLS/internal/stream"
 )
 
 //go:embed web
@@ -39,8 +42,46 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	segment := seconds(cfg.Server.SegmentDuration)
+	hub := stream.NewHub(ctx, stream.Options{
+		SegmentDuration: segment,
+		PartDuration:    seconds(cfg.Server.PartDuration),
+		AnyStream:       cfg.Server.AnyStream,
+		Token:           cfg.Server.Token,
+	})
+	for name, s := range cfg.Streams {
+		if err := hub.Add(name, stream.Config{Token: s.Token}); err != nil {
+			return err
+		}
+	}
+
+	var udpMux ice.UDPMux
+	var tcpMux ice.TCPMux
+	if port := int(cfg.Server.WebRTCPort); port != 0 {
+		u, t, err := server.ListenICE(port)
+		if err != nil {
+			return err
+		}
+		defer u.Close()
+		defer t.Close()
+		udpMux, tcpMux = u, t
+		log.Printf("WebRTC on port %d (UDP and TCP)", port)
+	}
+
 	web, _ := fs.Sub(webFS, "web")
-	srv, err := server.New(ctx, server.Options{Config: cfg, Web: web})
+	srv, err := server.New(ctx, hub, server.Options{
+		ICEUDPMux:        udpMux,
+		ICETCPMux:        tcpMux,
+		ICEServers:       cfg.Server.ICEServers,
+		ICEUsername:      cfg.Server.ICEUsername,
+		ICECredential:    cfg.Server.ICECredential,
+		ICECandidates:    cfg.Server.ICECandidates,
+		PortMin:          cfg.Server.WebRTCPortMin,
+		PortMax:          cfg.Server.WebRTCPortMax,
+		KeyFrameInterval: segment,
+		CORSOrigins:      cfg.Server.CrossOriginDomains,
+		Web:              web,
+	})
 	if err != nil {
 		return err
 	}
@@ -48,7 +89,7 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 
 	errc := make(chan error, 1)
 	go func() { errc <- httpSrv.ListenAndServe() }()
-	log.Printf("listening on %s: publish to /whip/{name}, play /hls/{name}/index.m3u8", cfg.Server.HTTPPort)
+	log.Printf("listening on %s, %d stream(s): publish to /whip/{name}, play /hls/{name}/index.m3u8", cfg.Server.HTTPPort, len(cfg.Streams))
 
 	select {
 	case err := <-errc:
@@ -60,9 +101,11 @@ func run(ctx context.Context, args []string, stderr io.Writer) error {
 	shutdownCtx, done := context.WithTimeout(context.Background(), 5*time.Second)
 	defer done()
 	err = httpSrv.Shutdown(shutdownCtx)
-	srv.Wait()
+	hub.Wait()
 	return err
 }
+
+func seconds(f float64) time.Duration { return time.Duration(f * float64(time.Second)) }
 
 // loadConfig reads -config, or builds a config from flags when the default
 // config.json does not exist.
