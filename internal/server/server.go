@@ -3,10 +3,8 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"html/template"
@@ -405,31 +403,10 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stream is not live", http.StatusNotFound)
 		return
 	}
-	if r.PathValue("file") == "init.mp4" {
-		w.Header().Set("Content-Type", "video/mp4")
-		w.Header().Set("Cache-Control", "max-age=3600")
-		w.Write(fixOpusInit(m.Init()))
-		return
-	}
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = r.PathValue("file")
 	r2.URL.RawPath = ""
 	m.ServeHTTP(w, r2)
-}
-
-// fixOpusInit sets the Opus input sample rate in the dOps box when it is
-// 0. vdk format/fmp4 wrote 0 until deepch/vdk#151, and Chrome refuses such
-// an init segment, so Opus streams did not play there. Drop this once
-// go.mod has a vdk with that fix.
-func fixOpusInit(init []byte) []byte {
-	i := bytes.Index(init, []byte("dOps"))
-	// "dOps", version, output channels, pre-skip (2), input sample rate (4)
-	if i < 0 || len(init) < i+12 || !bytes.Equal(init[i+8:i+12], []byte{0, 0, 0, 0}) {
-		return init
-	}
-	out := bytes.Clone(init)
-	binary.BigEndian.PutUint32(out[i+8:], 48000)
-	return out
 }
 
 // StreamInfo is one entry of GET /api/streams.

@@ -398,35 +398,19 @@ func TestG711IsDropped(t *testing.T) {
 	}
 }
 
-func TestFixOpusInit(t *testing.T) {
-	m, err := hls.NewMuxer(append(clipCodecs(t), opusparser.NewCodecData(2)), hls.Options{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	fixed := fixOpusInit(m.Init())
-	i := bytes.Index(fixed, []byte("dOps"))
-	if i < 0 || binary.BigEndian.Uint32(fixed[i+8:]) != 48000 {
-		t.Fatalf("dOps not fixed: % x", fixed[i:])
-	}
-	if again := fixOpusInit(fixed); !bytes.Equal(again, fixed) {
-		t.Error("a fixed init changed again")
-	}
-	if v := clipInit(t); !bytes.Equal(fixOpusInit(v), v) {
-		t.Error("an init without Opus changed")
-	}
-}
-
-func clipCodecs(t *testing.T) []av.CodecData {
+// The Opus dOps box must carry the input sample rate: Chrome refuses an
+// init segment with 0 (fixed in vdk v0.0.33, deepch/vdk#151).
+func TestOpusInitPlaysInChrome(t *testing.T) {
 	codecs, _ := clip(t)
-	return codecs
-}
-
-func clipInit(t *testing.T) []byte {
-	m, err := hls.NewMuxer(clipCodecs(t), hls.Options{})
+	m, err := hls.NewMuxer(append(codecs, opusparser.NewCodecData(2)), hls.Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return m.Init()
+	init := m.Init()
+	i := bytes.Index(init, []byte("dOps"))
+	if i < 0 || binary.BigEndian.Uint32(init[i+8:]) != 48000 {
+		t.Fatalf("dOps: % x", init[i:])
+	}
 }
 
 // A codec change starts a new muxer; the stream stays live and the new
