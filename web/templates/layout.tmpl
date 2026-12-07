@@ -1,0 +1,101 @@
+{{ define "head" -}}
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>{{ if .Title }}{{ .Title }} · {{ end }}WHIPtoHLS</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230f172a'/%3E%3Cpath d='M12 9.5v13l10-6.5z' fill='white'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+{{- end }}
+
+{{ define "header" -}}
+<header class="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur">
+  <div class="mx-auto flex h-16 max-w-6xl items-center gap-3 px-4 sm:gap-6 sm:px-6">
+    <a href="/" class="flex shrink-0 items-center gap-2.5 font-semibold tracking-tight">
+      <span class="grid size-7 place-items-center rounded-lg bg-slate-900 text-white">
+        <svg viewBox="0 0 24 24" class="size-3.5" fill="currentColor"><path d="M8 5.1v13.8a1 1 0 0 0 1.5.9l10.8-6.9a1 1 0 0 0 0-1.7L9.5 4.2A1 1 0 0 0 8 5.1Z"/></svg>
+      </span>
+      WHIPtoHLS
+    </a>
+    <p class="hidden text-sm text-slate-500 sm:block">WHIP in, HLS out</p>
+    <nav class="ml-auto flex items-center gap-0.5 whitespace-nowrap text-sm sm:gap-1">
+      {{- if .Stream }}
+      <a href="/play/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "play" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Watch</a>
+      <a href="/publish/{{ .Stream }}" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "publish" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">Publish</a>
+      {{- end }}
+      {{- if gt (len .Streams) 1 }}
+      <a href="/grid" class="rounded-lg px-2.5 py-1.5 transition sm:px-3 {{ if eq .Page "grid" }}bg-slate-100 font-medium text-slate-900{{ else }}text-slate-500 hover:text-slate-900{{ end }}">All streams</a>
+      {{- end }}
+    </nav>
+  </div>
+</header>
+{{- end }}
+
+{{ define "sidebar" -}}
+<aside class="min-w-0">
+  <p class="mb-2 px-1 text-xs font-medium uppercase tracking-wide text-slate-400">Streams</p>
+  {{- if .Streams }}
+  <nav class="flex gap-1 overflow-x-auto pb-1 text-sm lg:flex-col lg:overflow-visible">
+    {{- range .Streams }}
+    <a href="/{{ $.Page }}/{{ . }}" data-stream="{{ . }}"
+       class="flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2 transition {{ if eq . $.Stream }}bg-white font-medium text-slate-900 shadow-sm ring-1 ring-slate-200{{ else }}text-slate-500 hover:bg-white hover:text-slate-900{{ end }}">
+      <span class="stream-dot size-2 shrink-0 rounded-full bg-slate-300"></span>
+      <span class="truncate">{{ . }}</span>
+    </a>
+    {{- end }}
+  </nav>
+  {{- else }}
+  <p class="rounded-lg border border-dashed border-slate-300 px-3 py-4 text-sm text-slate-500">No streams yet. Publish to <span class="font-mono">/whip/{name}</span>.</p>
+  {{- end }}
+</aside>
+{{- end }}
+
+{{ define "whip-card" -}}
+<div class="mt-4 rounded-xl bg-white p-4 ring-1 ring-slate-200 sm:p-5">
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <h2 class="text-sm font-semibold">Publish to {{ .Stream }}</h2>
+    <span class="text-xs text-slate-400">OBS 30+ · Settings → Stream → Service: WHIP</span>
+  </div>
+  <dl class="mt-3 grid gap-2 text-sm sm:grid-cols-[110px_minmax(0,1fr)] sm:items-center">
+    <dt class="text-xs font-medium uppercase tracking-wide text-slate-400">WHIP URL</dt>
+    <dd class="flex min-w-0 items-center gap-2">
+      <code data-abs="/whip/{{ .Stream }}" class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700">/whip/{{ .Stream }}</code>
+      <button type="button" data-copy class="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 transition hover:text-slate-900">Copy</button>
+    </dd>
+    <dt class="text-xs font-medium uppercase tracking-wide text-slate-400">HLS URL</dt>
+    <dd class="flex min-w-0 items-center gap-2">
+      <code data-abs="/hls/{{ .Stream }}/index.m3u8" class="min-w-0 flex-1 truncate rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 font-mono text-xs text-slate-700">/hls/{{ .Stream }}/index.m3u8</code>
+      <button type="button" data-copy class="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-600 transition hover:text-slate-900">Copy</button>
+    </dd>
+    <dt class="text-xs font-medium uppercase tracking-wide text-slate-400">Token</dt>
+    <dd class="text-xs text-slate-500">{{ if .Token }}Bearer token required (set in config.json){{ else }}none, anyone can publish{{ end }}</dd>
+  </dl>
+</div>
+{{- end }}
+
+{{ define "footer-js" -}}
+<script>
+  // Absolute URLs for the copy boxes, and live dots in the stream list.
+  for (const el of document.querySelectorAll('[data-abs]')) el.textContent = location.origin + el.dataset.abs;
+  for (const b of document.querySelectorAll('[data-copy]')) {
+    b.addEventListener('click', () => {
+      const text = b.previousElementSibling.textContent;
+      navigator.clipboard.writeText(text).then(() => { b.textContent = 'Copied'; setTimeout(() => { b.textContent = 'Copy'; }, 1500); });
+    });
+  }
+  async function dots() {
+    try {
+      const list = await (await fetch('/api/streams', { cache: 'no-store' })).json();
+      const live = new Set(list.filter((s) => s.live).map((s) => s.name));
+      for (const a of document.querySelectorAll('[data-stream]')) {
+        a.querySelector('.stream-dot').className = 'stream-dot size-2 shrink-0 rounded-full ' + (live.has(a.dataset.stream) ? 'bg-green-500' : 'bg-slate-300');
+      }
+    } catch { /* server restarting */ }
+  }
+  dots();
+  setInterval(dots, 3000);
+</script>
+{{- end }}

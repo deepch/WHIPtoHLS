@@ -1,0 +1,76 @@
+{{ template "head" . }}
+<body class="min-h-screen bg-[#f6f7f9] text-slate-900 antialiased">
+  {{ template "header" . }}
+
+  <main class="mx-auto grid max-w-6xl grid-cols-[minmax(0,1fr)] gap-6 px-4 py-6 sm:px-6 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8 lg:py-8">
+    {{ template "sidebar" . }}
+
+    <section class="min-w-0">
+      <div class="overflow-hidden rounded-2xl bg-white shadow-sm ring-1 ring-slate-200">
+        <div id="stage" data-state="idle" class="group relative aspect-video bg-slate-950">
+          <video id="preview" autoplay muted playsinline class="absolute inset-0 size-full object-contain"></video>
+
+          <!-- Idle -->
+          <div class="absolute inset-0 hidden place-items-center bg-slate-950 px-6 group-data-[state=idle]:grid">
+            <div class="flex max-w-md flex-col items-center gap-3 text-center">
+              <span class="grid size-10 place-items-center rounded-full bg-white/10 text-slate-300">
+                <svg viewBox="0 0 24 24" class="size-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m16 13 5.2 3.5a.5.5 0 0 0 .8-.4V7.9a.5.5 0 0 0-.8-.4L16 11"/><rect x="2" y="6" width="14" height="12" rx="2"/></svg>
+              </span>
+              <p class="font-medium text-white">Publish from this browser</p>
+              <p class="text-xs text-slate-400">Your camera or screen goes to the server over WHIP as H.264, and everyone watches it as HLS.</p>
+            </div>
+          </div>
+
+          <!-- Error -->
+          <div class="absolute inset-0 hidden place-items-center bg-slate-950 px-6 group-data-[state=error]:grid">
+            <div class="flex max-w-md flex-col items-center gap-3 text-center">
+              <span class="grid size-10 place-items-center rounded-full bg-red-500/15 text-red-400">
+                <svg viewBox="0 0 24 24" class="size-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 8v5M12 16.5v.01"/><circle cx="12" cy="12" r="9"/></svg>
+              </span>
+              <p class="font-medium text-white">Can't publish</p>
+              <p id="error-text" class="break-words font-mono text-xs text-slate-400"></p>
+            </div>
+          </div>
+
+          <span class="pointer-events-none absolute left-3 top-3 inline-flex items-center gap-1.5 rounded-md bg-white/90 px-2 py-1 text-xs font-semibold text-slate-900 shadow-sm">
+            <span id="badge-dot" class="size-1.5 rounded-full bg-slate-400"></span>
+            <span id="badge-text">NOT PUBLISHING</span>
+          </span>
+        </div>
+
+        <form id="form" class="flex flex-wrap items-center gap-2 px-5 py-4">
+          <select id="source" class="h-10 rounded-lg border border-slate-200 bg-slate-50 px-3 text-sm focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/15">
+            <option value="camera">Camera and microphone</option>
+            <option value="screen">Screen</option>
+          </select>
+          {{- if .Token }}
+          <input id="token" type="password" autocomplete="off" placeholder="Bearer token"
+                 class="h-10 min-w-0 flex-1 rounded-lg border border-slate-200 bg-slate-50 px-3 font-mono text-sm placeholder:text-slate-400 focus:border-blue-500 focus:bg-white focus:outline-none focus:ring-4 focus:ring-blue-500/15 sm:max-w-56">
+          {{- end }}
+          <div class="ml-auto flex flex-wrap items-center gap-2 text-xs">
+            <span id="res" class="hidden rounded-md bg-slate-100 px-2 py-1 font-medium text-slate-600"></span>
+            <span id="codec" class="hidden rounded-md bg-slate-100 px-2 py-1 font-medium text-slate-600"></span>
+            <span id="rate" class="hidden rounded-md bg-slate-100 px-2 py-1 font-medium tabular-nums text-slate-600"></span>
+          </div>
+          <button id="btn-stop" type="button" disabled class="hidden h-10 shrink-0 rounded-lg border border-slate-200 bg-white px-4 text-sm font-medium text-slate-700 shadow-sm transition hover:text-slate-900">Stop</button>
+          <button id="btn-go" type="submit" class="h-10 shrink-0 rounded-lg bg-blue-600 px-4 text-sm font-medium text-white shadow-sm transition hover:bg-blue-700 focus:outline-none focus-visible:ring-4 focus-visible:ring-blue-500/30 active:scale-[0.98] disabled:opacity-50">Start publishing</button>
+        </form>
+      </div>
+
+      {{ template "whip-card" . }}
+
+      <details class="group mt-4 rounded-xl bg-white ring-1 ring-slate-200">
+        <summary class="flex cursor-pointer list-none items-center justify-between px-4 py-2.5 text-xs font-medium text-slate-500 hover:text-slate-900">
+          Connection log
+          <svg viewBox="0 0 24 24" class="size-4 transition group-open:rotate-180" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <pre id="log" class="max-h-56 overflow-auto border-t border-slate-100 px-4 py-3 font-mono text-xs leading-relaxed text-slate-500"></pre>
+      </details>
+
+      <script>window.STREAM = {{ .Stream }};</script>
+      <script src="/static/js/publish.js"></script>
+    </section>
+  </main>
+  {{ template "footer-js" . }}
+</body>
+</html>

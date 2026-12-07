@@ -19,7 +19,8 @@
 
 Open `/publish/{name}`, pick the camera or the screen, enter the token if
 the stream has one and press *Start publishing*. The page asks the browser
-for H.264. Camera access needs `https://` or `localhost`.
+for H.264 and a fixed resolution (it drops frames, not pixels, when the
+network is slow). Camera access needs `https://` or `localhost`.
 
 ### GStreamer
 
@@ -38,6 +39,47 @@ gst-launch-1.0 videotestsrc is-live=true ! videoconvert ! x264enc tune=zerolaten
   reconnects when the stream restarts.
 - Anywhere else: `http://your-host:8083/hls/{name}/index.m3u8` in VLC,
   ffplay, a smart TV, `<video>` on iOS, or as the origin of a CDN.
+
+## The web UI
+
+<p align="center">
+  <img src="img/desktop-player.jpg" alt="Player with the stream list" width="100%">
+</p>
+
+**Player** (`/play/{name}`; `/` opens the first stream). The stream list is
+on the left (a scrolling row on phones), green dots mark live streams. The
+badge shows `OFFLINE`, `CONNECTING` or `LIVE`; under the picture are the
+resolution, the codecs, the distance to the live edge and the player
+engine (hls.js, or native HLS in Safari). Hovering the picture shows
+sound, picture-in-picture and fullscreen. The card below has the WHIP and
+HLS URLs to copy into OBS or another player. `?embed=1` gives a bare
+player for an iframe.
+
+<p align="center">
+  <img src="img/desktop-waiting.jpg" alt="Player waiting for a publisher" width="100%">
+</p>
+
+While nobody publishes, the player waits and starts by itself when
+someone does; when the publisher leaves it goes back to waiting.
+
+<p align="center">
+  <img src="img/desktop-publish.jpg" alt="Publishing the camera from the browser" width="100%">
+</p>
+
+**Publish** (`/publish/{name}`). A WHIP client in the page: camera and
+microphone, or the screen, sent as H.264 and Opus. The token field shows
+when the stream has a token. Under the preview are the sent resolution,
+codec and bitrate. *Stop* sends DELETE.
+
+<p align="center">
+  <img src="img/desktop-grid.jpg" alt="All streams on one page" width="100%">
+</p>
+
+**All streams** (`/grid`). Every stream at once, two per row; each tile is
+an independent player.
+
+The CSS is Tailwind, compiled into `web/static/css/app.css` and embedded;
+`tools/tailwind/input.css` says how to rebuild it after changing classes.
 
 ## Latency
 
@@ -78,4 +120,5 @@ over `http://`.
 | connects, never turns live | no key frame or no SPS/PPS: set a keyframe interval; ICE failed: check UDP, `ice_candidates` |
 | player waits forever | playlist `404`: nobody publishes to that name |
 | picture stalls every few seconds | encoder key frame interval much longer than `segment_duration` |
+| player restarts now and then | the publisher changed resolution; each change starts a new init segment |
 | no sound | audio is G.711 (dropped); use Opus |

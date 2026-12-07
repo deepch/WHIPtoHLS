@@ -3,7 +3,7 @@ module github.com/deepch/WHIPtoHLS
 go 1.25.0
 
 require (
-	github.com/deepch/vdk v0.0.33-0.20261206190213-c0f6642faf13
+	github.com/deepch/vdk v0.0.33-0.20261207042317-90ee24c0d5dd
 	github.com/pion/webrtc/v4 v4.2.29
 )
 

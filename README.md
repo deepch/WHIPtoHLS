@@ -6,18 +6,26 @@ A WHIP client publishes in, browsers play HLS out. One small Go binary, no
 ffmpeg, no GStreamer, no transcoding: the H.264 and Opus that OBS or a
 browser sends over WebRTC are repackaged into fMP4 HLS as is.
 
+<p align="center">
+  <img src="doc/img/desktop-player.jpg" alt="Player in a desktop browser" width="74%">
+  &nbsp;
+  <img src="doc/img/mobile-player.jpg" alt="Player on a phone" width="22%">
+</p>
+
 - **Any WHIP client.** OBS 30+, a browser tab (built-in publish page),
   GStreamer `whipsink`, anything that speaks
   [RFC 9725](https://www.rfc-editor.org/rfc/rfc9725).
 - **Any HLS player.** Safari and iOS natively, other browsers with the
   embedded hls.js player, VLC, ffplay, smart TVs, CDNs.
+- **Web UI.** Stream list with live dots, player, all streams on one
+  page, and a page that publishes your camera or screen from the browser.
 - **Low-Latency HLS** with `part_duration`, plain HLS without it.
 - **Token per stream.** `Authorization: Bearer` on the WHIP POST and DELETE.
 - **Small.** One static binary with the UI inside, no cgo.
 
 | Guide | API |
 |---|---|
-| [OBS, browser, GStreamer, Docker, network, troubleshooting](doc/guide.md) | [WHIP and HLS endpoints with examples](doc/api.md) |
+| [OBS, browser, GStreamer, web UI, network, troubleshooting](doc/guide.md) | [WHIP and HLS endpoints with examples](doc/api.md) |
 
 ## Quick start
 
@@ -29,8 +37,9 @@ cd WHIPtoHLS
 go run .
 ```
 
-Open <http://127.0.0.1:8083>, click **Publish from this browser** next to
-`demo`, allow the camera, then open **Play** in another tab.
+Open <http://127.0.0.1:8083/publish/demo>, press **Start publishing** and
+allow the camera, then open <http://127.0.0.1:8083/play/demo> in another
+tab.
 
 From OBS: *Settings → Stream → Service: WHIP*, server
 `http://127.0.0.1:8083/whip/demo`, bearer token empty (or the stream's
@@ -75,11 +84,14 @@ flowchart LR
 2. Once ICE connects and the first key frame brings SPS and PPS, the
    stream gets an HLS muxer and turns live.
 3. Every packet goes into the muxer unchanged. A segment ends at the first
-   key frame after `segment_duration`, so set the encoder's key frame
-   interval to the segment length (OBS: *Keyframe Interval* 2 s).
-4. Players load `/hls/{name}/index.m3u8`. The playlist answers
+   key frame after `segment_duration`. The server asks the publisher for a
+   key frame (RTCP PLI) once per segment, which browsers need; OBS also
+   sends them on its own *Keyframe Interval*.
+4. If the publisher changes resolution (new SPS), a new muxer starts with a
+   new init segment and players reload.
+5. Players load `/hls/{name}/index.m3u8`. The playlist answers
    `404` while nobody publishes.
-5. DELETE on the session URL, a closed tab or a failed connection ends the
+6. DELETE on the session URL, a closed tab or a failed connection ends the
    publish; the name is free again.
 
 The code is two packages and two vdk ones:
@@ -88,6 +100,7 @@ The code is two packages and two vdk ones:
 |---|---|
 | `internal/config` | `config.json`: parse, defaults, validation |
 | `internal/server` | pages, WHIP routing and tokens, HLS routing, CORS |
+| `web` | templates, player and publisher JS, Tailwind CSS (source in `tools/tailwind`) |
 | vdk `format/whip` | WHIP endpoint, WebRTC, RTP → `av.Packet` |
 | vdk `format/hls` | `av.Packet` → fMP4 HLS and LL-HLS |
 
@@ -135,8 +148,8 @@ start. Without a config file the binary runs from flags (`-listen`,
 ## Limits
 
 - Video must be H.264: HLS carries no VP8. The browser publish page asks for
-  H.264; in OBS pick an H.264 encoder. Opus audio is passed through; G.711
-  is dropped (fMP4 HLS cannot carry it).
+  H.264 and a fixed resolution; in OBS pick an H.264 encoder. Opus audio is
+  passed through; G.711 is dropped (fMP4 HLS cannot carry it).
 - One publisher per name; a second one gets `409 Conflict` until the first
   leaves.
 - No trickle ICE; every WHIP client handles that.

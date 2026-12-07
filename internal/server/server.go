@@ -3,10 +3,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"io/fs"
 	"log"
@@ -62,6 +65,7 @@ type Server struct {
 	cfg  *config.Config
 	whip WHIP
 	mux  *http.ServeMux
+	tmpl *template.Template
 
 	mu      sync.Mutex
 	streams map[string]*publish // name -> publisher, or a reservation
@@ -109,25 +113,26 @@ func New(ctx context.Context, opts Options) (*Server, error) {
 		if err != nil {
 			return nil, err
 		}
-		s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
-		page := func(file string) http.HandlerFunc {
-			return func(w http.ResponseWriter, r *http.Request) {
-				if n := r.PathValue("name"); n != "" && !config.ValidName(n) {
-					http.NotFound(w, r)
-					return
-				}
-				b, err := fs.ReadFile(opts.Web, file)
-				if err != nil {
-					http.Error(w, err.Error(), http.StatusInternalServerError)
-					return
-				}
-				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				w.Write(b)
-			}
+		if s.tmpl, err = template.ParseFS(opts.Web, "templates/*.tmpl"); err != nil {
+			return nil, err
 		}
-		s.mux.HandleFunc("GET /{$}", page("index.html"))
-		s.mux.HandleFunc("GET /play/{name}", page("player.html"))
-		s.mux.HandleFunc("GET /publish/{name}", page("publish.html"))
+		s.mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(static)))
+		s.mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+			if names := s.names(); len(names) > 0 {
+				http.Redirect(w, r, "/play/"+names[0], http.StatusFound)
+				return
+			}
+			s.render(w, r, "player.tmpl", "play", "")
+		})
+		s.mux.HandleFunc("GET /play/{name}", func(w http.ResponseWriter, r *http.Request) {
+			s.render(w, r, "player.tmpl", "play", r.PathValue("name"))
+		})
+		s.mux.HandleFunc("GET /publish/{name}", func(w http.ResponseWriter, r *http.Request) {
+			s.render(w, r, "publish.tmpl", "publish", r.PathValue("name"))
+		})
+		s.mux.HandleFunc("GET /grid", func(w http.ResponseWriter, r *http.Request) {
+			s.render(w, r, "grid.tmpl", "grid", "")
+		})
 	}
 	return s, nil
 }
@@ -297,22 +302,28 @@ func (s *Server) onPublish(sess Session) {
 		log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
 		return
 	}
-	m, err := hls.NewMuxer(codecs, hls.Options{
-		SegmentDuration: seconds(s.cfg.Server.SegmentDuration),
-		PartDuration:    seconds(s.cfg.Server.PartDuration),
-	})
+	m, err := s.newMuxer(p, codecs)
 	if err != nil {
 		log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
 		return
 	}
-	defer m.Close()
-	p.mu.Lock()
-	p.hls, p.codecs = m, m.Codecs()
-	p.mu.Unlock()
+	defer func() { m.Close() }()
 	log.Printf("%s: live, codecs %s", name, m.Codecs())
 
 	for {
 		pkt, err := sess.ReadPacket()
+		if errors.Is(err, errCodecChanged) {
+			// New SPS/PPS, e.g. the publisher changed resolution. The
+			// old init segment cannot decode it: start a new muxer, and
+			// players reload (hls.js sees the playlist restart).
+			if codecs, err = sess.Streams(); err == nil {
+				m.Close()
+				if m, err = s.newMuxer(p, codecs); err == nil {
+					log.Printf("%s: codecs changed to %s", name, m.Codecs())
+					continue
+				}
+			}
+		}
 		if err != nil {
 			if !errors.Is(err, io.EOF) {
 				log.Printf("%s: publisher %s: %v", name, sess.ID(), err)
@@ -325,6 +336,22 @@ func (s *Server) onPublish(sess Session) {
 		}
 	}
 	log.Printf("%s: publisher %s gone after %s", name, sess.ID(), time.Since(p.started).Round(time.Second))
+}
+
+// newMuxer creates the HLS muxer of a publisher and makes it the one
+// players get.
+func (s *Server) newMuxer(p *publish, codecs []av.CodecData) (*hls.Muxer, error) {
+	m, err := hls.NewMuxer(codecs, hls.Options{
+		SegmentDuration: seconds(s.cfg.Server.SegmentDuration),
+		PartDuration:    seconds(s.cfg.Server.PartDuration),
+	})
+	if err != nil {
+		return nil, err
+	}
+	p.mu.Lock()
+	p.hls, p.codecs = m, m.Codecs()
+	p.mu.Unlock()
+	return m, nil
 }
 
 func (s *Server) remove(name string, p *publish) {
@@ -378,10 +405,31 @@ func (s *Server) handleHLS(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "stream is not live", http.StatusNotFound)
 		return
 	}
+	if r.PathValue("file") == "init.mp4" {
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Cache-Control", "max-age=3600")
+		w.Write(fixOpusInit(m.Init()))
+		return
+	}
 	r2 := r.Clone(r.Context())
 	r2.URL.Path = r.PathValue("file")
 	r2.URL.RawPath = ""
 	m.ServeHTTP(w, r2)
+}
+
+// fixOpusInit sets the Opus input sample rate in the dOps box when it is
+// 0. vdk format/fmp4 wrote 0 until deepch/vdk#151, and Chrome refuses such
+// an init segment, so Opus streams did not play there. Drop this once
+// go.mod has a vdk with that fix.
+func fixOpusInit(init []byte) []byte {
+	i := bytes.Index(init, []byte("dOps"))
+	// "dOps", version, output channels, pre-skip (2), input sample rate (4)
+	if i < 0 || len(init) < i+12 || !bytes.Equal(init[i+8:i+12], []byte{0, 0, 0, 0}) {
+		return init
+	}
+	out := bytes.Clone(init)
+	binary.BigEndian.PutUint32(out[i+8:], 48000)
+	return out
 }
 
 // StreamInfo is one entry of GET /api/streams.
@@ -394,18 +442,56 @@ type StreamInfo struct {
 	WHIP   string `json:"whip"`
 }
 
-func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
-	names := map[string]bool{}
+// names lists the configured streams and the live ones, sorted.
+func (s *Server) names() []string {
+	set := map[string]bool{}
 	for n := range s.cfg.Streams {
-		names[n] = true
+		set[n] = true
 	}
 	s.mu.Lock()
 	for n := range s.streams {
-		names[n] = true
+		set[n] = true
 	}
 	s.mu.Unlock()
+	names := make([]string, 0, len(set))
+	for n := range set {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// render executes a page template. A stream page needs a name that can
+// be published to.
+func (s *Server) render(w http.ResponseWriter, r *http.Request, file, page, name string) {
+	var token string
+	if name != "" {
+		var ok bool
+		if token, ok = s.token(name); !ok {
+			http.NotFound(w, r)
+			return
+		}
+	}
+	data := map[string]any{
+		"Title":   name,
+		"Page":    page,
+		"Stream":  name,
+		"Streams": s.names(),
+		"Token":   token != "",
+		"Embed":   r.URL.Query().Has("embed"),
+	}
+	if page == "grid" {
+		data["Title"] = "All streams"
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if err := s.tmpl.ExecuteTemplate(w, file, data); err != nil {
+		log.Printf("template %s: %v", file, err)
+	}
+}
+
+func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 	list := []StreamInfo{}
-	for n := range names {
+	for _, n := range s.names() {
 		info := StreamInfo{Name: n, HLS: "/hls/" + n + "/index.m3u8", WHIP: "/whip/" + n}
 		if p, m := s.live(n); m != nil {
 			p.mu.Lock()
@@ -415,7 +501,6 @@ func (s *Server) handleList(w http.ResponseWriter, r *http.Request) {
 		}
 		list = append(list, info)
 	}
-	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	json.NewEncoder(w).Encode(list)

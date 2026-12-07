@@ -84,6 +84,7 @@ ffplay http://127.0.0.1:8083/hls/studio/index.m3u8
 
 | Path | Page |
 |---|---|
-| `/` | stream list |
-| `/play/{name}` | HLS player (native HLS in Safari, hls.js elsewhere) |
+| `/` | redirects to the first stream's player |
+| `/play/{name}` | HLS player (native HLS in Safari, hls.js elsewhere); `?embed=1` for an iframe |
 | `/publish/{name}` | browser WHIP publisher (camera or screen) |
+| `/grid` | all streams on one page |

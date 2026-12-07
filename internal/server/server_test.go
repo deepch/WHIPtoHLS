@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,8 @@ import (
 	"github.com/deepch/vdk/av"
 	"github.com/deepch/vdk/codec"
 	"github.com/deepch/vdk/codec/h264parser"
+	"github.com/deepch/vdk/codec/opusparser"
+	"github.com/deepch/vdk/format/hls"
 
 	"github.com/deepch/WHIPtoHLS/internal/config"
 )
@@ -74,6 +78,9 @@ type fakeSession struct {
 	pkts     chan av.Packet
 	once     sync.Once
 	closed   chan struct{}
+
+	// changeAt > 0 reports errCodecChanged before packet changeAt.
+	changeAt, read int
 }
 
 func (f *fakeSession) ID() string   { return f.id }
@@ -88,6 +95,11 @@ func (f *fakeSession) Streams() ([]av.CodecData, error) {
 }
 
 func (f *fakeSession) ReadPacket() (av.Packet, error) {
+	if f.changeAt > 0 && f.read == f.changeAt {
+		f.changeAt = 0
+		return av.Packet{}, errCodecChanged
+	}
+	f.read++
 	select {
 	case p := <-f.pkts:
 		return p, nil
@@ -105,6 +117,7 @@ func (f *fakeSession) Close() error {
 type fakeWHIP struct {
 	codecs    []av.CodecData
 	pkts      []av.Packet
+	changeAt  int
 	onPublish func(Session)
 
 	mu       sync.Mutex
@@ -138,7 +151,7 @@ func (f *fakeWHIP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.n++
-		s := &fakeSession{id: fmt.Sprint("s", f.n), path: r.URL.Path, codecs: f.codecs, pkts: make(chan av.Packet, len(f.pkts)), closed: make(chan struct{})}
+		s := &fakeSession{id: fmt.Sprint("s", f.n), path: r.URL.Path, codecs: f.codecs, pkts: make(chan av.Packet, len(f.pkts)), closed: make(chan struct{}), changeAt: f.changeAt}
 		for _, p := range f.pkts {
 			s.pkts <- p
 		}
@@ -168,10 +181,10 @@ func newServer(t *testing.T, cfgJSON string, codecs []av.CodecData, pkts []av.Pa
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	web := fstest.MapFS{
-		"index.html":       {Data: []byte("index")},
-		"player.html":      {Data: []byte("player")},
-		"publish.html":     {Data: []byte("publish")},
-		"static/js/app.js": {Data: []byte("js")},
+		"templates/player.tmpl":  {Data: []byte("player {{ .Stream }} {{ len .Streams }}")},
+		"templates/publish.tmpl": {Data: []byte("publish {{ .Stream }} {{ .Token }}")},
+		"templates/grid.tmpl":    {Data: []byte("grid {{ len .Streams }}")},
+		"static/js/app.js":       {Data: []byte("js")},
 	}
 	s, err := New(ctx, Options{
 		Config: cfg,
@@ -353,10 +366,13 @@ func TestCORSAndPages(t *testing.T) {
 		t.Errorf("foreign preflight: %d", resp.StatusCode)
 	}
 
-	for path, want := range map[string]string{"/": "index", "/play/demo": "player", "/publish/demo": "publish", "/static/js/app.js": "js"} {
+	for path, want := range map[string]string{"/": "player demo 1", "/play/demo": "player demo 1", "/publish/demo": "publish demo false", "/grid": "grid 1", "/static/js/app.js": "js"} {
 		if resp, body := do(t, "GET", ts.URL+path, "", "", ""); resp.StatusCode != 200 || body != want {
 			t.Errorf("%s: %d %q", path, resp.StatusCode, body)
 		}
+	}
+	if resp, _ := do(t, "GET", ts.URL+"/play/other", "", "", ""); resp.StatusCode != 404 {
+		t.Errorf("unknown stream page: %d", resp.StatusCode)
 	}
 	if resp, _ := do(t, "PATCH", ts.URL+"/whip/demo/x", "application/trickle-ice-sdpfrag", "", ""); resp.StatusCode != 405 {
 		t.Errorf("PATCH: %d", resp.StatusCode)
@@ -379,5 +395,65 @@ func TestG711IsDropped(t *testing.T) {
 	}
 	if resp, _ := do(t, "GET", ts.URL+"/hls/demo/seg/0.m4s", "", "", ""); resp.StatusCode != 200 {
 		t.Errorf("segment: %d", resp.StatusCode)
+	}
+}
+
+func TestFixOpusInit(t *testing.T) {
+	m, err := hls.NewMuxer(append(clipCodecs(t), opusparser.NewCodecData(2)), hls.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixed := fixOpusInit(m.Init())
+	i := bytes.Index(fixed, []byte("dOps"))
+	if i < 0 || binary.BigEndian.Uint32(fixed[i+8:]) != 48000 {
+		t.Fatalf("dOps not fixed: % x", fixed[i:])
+	}
+	if again := fixOpusInit(fixed); !bytes.Equal(again, fixed) {
+		t.Error("a fixed init changed again")
+	}
+	if v := clipInit(t); !bytes.Equal(fixOpusInit(v), v) {
+		t.Error("an init without Opus changed")
+	}
+}
+
+func clipCodecs(t *testing.T) []av.CodecData {
+	codecs, _ := clip(t)
+	return codecs
+}
+
+func clipInit(t *testing.T) []byte {
+	m, err := hls.NewMuxer(clipCodecs(t), hls.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m.Init()
+}
+
+// A codec change starts a new muxer; the stream stays live and the new
+// muxer makes segments from the packets after the change.
+func TestCodecChange(t *testing.T) {
+	codecs, pkts := clip(t)
+	cfg, _, _ := config.Parse([]byte(cfgDemo))
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := New(ctx, Options{Config: cfg, NewWHIP: func(_ config.Server, onPublish func(Session)) WHIP {
+		return &fakeWHIP{codecs: codecs, pkts: pkts, changeAt: 10, onPublish: onPublish, sessions: map[string]*fakeSession{}}
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(s)
+	defer func() { ts.Close(); cancel(); s.Wait() }()
+	if resp, body := do(t, "POST", ts.URL+"/whip/demo", "application/sdp", "secret", "v=0"); resp.StatusCode != 201 {
+		t.Fatalf("publish: %d %s", resp.StatusCode, body)
+	}
+	// The first 10 packets (0.4 s) cannot complete a 0.5 s segment; the 40
+	// after the change (key frames every 0.4 s) complete one in the new
+	// muxer.
+	waitFor(t, "a segment after the change", func() bool {
+		resp, body := do(t, "GET", ts.URL+"/hls/demo/index.m3u8", "", "", "")
+		return resp.StatusCode == 200 && strings.Contains(body, "seg/0.m4s")
+	})
+	if !isLive(s, "demo") {
+		t.Error("stream ended on a codec change")
 	}
 }
