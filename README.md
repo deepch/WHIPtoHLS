@@ -29,7 +29,7 @@ browser sends over WebRTC are repackaged into fMP4 HLS as is.
 
 ## Quick start
 
-Requires Go 1.25 or newer.
+Requires Go 1.26 or newer.
 
 ```bash
 git clone https://github.com/deepch/WHIPtoHLS

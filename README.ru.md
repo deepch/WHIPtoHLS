@@ -30,7 +30,7 @@ fMP4 HLS как есть.
 
 ## Быстрый старт
 
-Нужен Go 1.25 или новее.
+Нужен Go 1.26 или новее.
 
 ```bash
 git clone https://github.com/deepch/WHIPtoHLS
