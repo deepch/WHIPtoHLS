@@ -1,6 +1,14 @@
-[English](README.md) · **Русский**
+[English](README.md) · **Русский** · [简体中文](README.zh-CN.md) · [Español](README.es.md) · [Português (Brasil)](README.pt-BR.md) · [Deutsch](README.de.md) · [Français](README.fr.md)
 
 # WHIPtoHLS
+
+[![Go 1.26.0](https://img.shields.io/badge/Go-1.26.0-007d9c)](go.mod) [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+[Руководство](doc/guide.md) · [API](doc/api.md) · [Конфигурация](config.json) · [Compose](doc/compose.yaml) · [Сборка из исходников](go.mod)
+
+**Путь медиаданных** · WHIP → HLS · H.264 · Opus
+
+Публикуйте из браузера или OBS. Для низкой задержки задайте part_duration.
 
 WHIP-клиент публикует поток, браузеры смотрят его по HLS. Один небольшой
 бинарный файл на Go, без ffmpeg, без GStreamer и без перекодирования:
@@ -167,3 +175,68 @@ vdk `format/whip` превращает WebRTC в `av.Packet`, vdk `format/hls` �
 ## Лицензия
 
 MIT
+
+## Локальный запуск · Go 1.26.0+
+
+Используйте свой тестовый источник. Храните пароли вне рабочей копии. Запускайте по одному серверу. Передавайте H.264 через страницу публикации или OBS.
+
+```sh
+git clone https://github.com/deepch/WHIPtoHLS.git
+cd WHIPtoHLS
+go run . -config config.json
+```
+
+### Конфигурация · [config.json](config.json)
+
+```json
+{
+  "server": {
+    "http_port": ":8083",
+    "ice_servers": [
+      "stun:stun.l.google.com:19302"
+    ],
+    "segment_duration": 2,
+    "part_duration": 0,
+    "any_stream": false
+  },
+  "streams": {
+    "demo": {
+      "token": ""
+    }
+  }
+}
+```
+
+Откройте страницу ниже. Если нет изображения, проверьте первый ключевой кадр, поддержку кодека и правила брандмауэра.
+
+<http://127.0.0.1:8083/stream/publish/demo> · [API](doc/api.md) `POST /whip/demo`
+
+Выберите H.264 с коротким интервалом ключевых кадров. Для WebRTC проверьте ICE, даже если HTTP работает.
+
+<http://127.0.0.1:8083/stream/player/demo> · `GET /hls/demo/index.m3u8`
+
+### Docker Compose · Linux
+
+Соберите образ локально. Пример Compose использует сеть хоста в Linux. Работайте в частной сети.
+
+```sh
+docker compose -f doc/compose.yaml up --build
+```
+
+В контейнере локальный адрес ведёт в сам контейнер. Для источника на хосте укажите доступный адрес в отдельной копии конфигурации.
+
+Для сети bridge задайте эти поля в server и укажите доступный адрес хоста в ice_candidates. `webrtc_port=8443`.
+
+```sh
+docker build -t whiptohls:local .
+docker run --rm -p 8083:8083 -p 8443:8443/udp -p 8443:8443/tcp -v "$PWD/config.json:/app/config.json:ro" whiptohls:local
+```
+
+### Разработка
+
+```sh
+go test -short ./...
+python3 .github/check_docs.py
+```
+
+Связанные проекты · [RTSPtoWeb](https://github.com/deepch/RTSPtoWeb) · [RTSPtoWebRTC](https://github.com/deepch/RTSPtoWebRTC) · [vdk](https://github.com/deepch/vdk) · [MIT](LICENSE)
